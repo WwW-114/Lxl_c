@@ -1,0 +1,70 @@
+Start testing: Dec 04 22:59 CST
+----------------------------------------------------------
+1/4 Testing: test_spinlock
+1/4 Test: test_spinlock
+Command: "/mnt/hgfs/daimacheshi/cpp_internet_study/component/lock_free_queue/build/test_spinlock"
+Directory: /mnt/hgfs/daimacheshi/cpp_internet_study/component/lock_free_queue/build
+"test_spinlock" start time: Dec 04 22:59 CST
+Output:
+----------------------------------------------------------
+SpinLock counter test passed: 800000
+SpinLock try_lock test passed
+test_spinlock: PASS
+<end of output>
+Test time =   0.08 sec
+----------------------------------------------------------
+Test Passed.
+"test_spinlock" end time: Dec 04 22:59 CST
+"test_spinlock" time elapsed: 00:00:00
+----------------------------------------------------------
+
+2/4 Testing: test_spsc_ring
+2/4 Test: test_spsc_ring
+Command: "/mnt/hgfs/daimacheshi/cpp_internet_study/component/lock_free_queue/build/test_spsc_ring"
+Directory: /mnt/hgfs/daimacheshi/cpp_internet_study/component/lock_free_queue/build
+"test_spsc_ring" start time: Dec 04 22:59 CST
+Output:
+----------------------------------------------------------
+test_spsc_ring: PASS (1000000 items, FIFO order verified)
+<end of output>
+Test time =   0.07 sec
+----------------------------------------------------------
+Test Passed.
+"test_spsc_ring" end time: Dec 04 22:59 CST
+"test_spsc_ring" time elapsed: 00:00:00
+----------------------------------------------------------
+
+3/4 Testing: test_mpmc_bounded_ring
+3/4 Test: test_mpmc_bounded_ring
+Command: "/mnt/hgfs/daimacheshi/cpp_internet_study/component/lock_free_queue/build/test_mpmc_bounded_ring"
+Directory: /mnt/hgfs/daimacheshi/cpp_internet_study/component/lock_free_queue/build
+"test_mpmc_bounded_ring" start time: Dec 04 22:59 CST
+Output:
+----------------------------------------------------------
+test_mpmc_bounded_ring: PASS (200000 ids, each consumed exactly once)
+<end of output>
+Test time =   0.04 sec
+----------------------------------------------------------
+Test Passed.
+"test_mpmc_bounded_ring" end time: Dec 04 22:59 CST
+"test_mpmc_bounded_ring" time elapsed: 00:00:00
+----------------------------------------------------------
+
+4/4 Testing: test_michael_scott_queue
+4/4 Test: test_michael_scott_queue
+Command: "/mnt/hgfs/daimacheshi/cpp_internet_study/component/lock_free_queue/build/test_michael_scott_queue"
+Directory: /mnt/hgfs/daimacheshi/cpp_internet_study/component/lock_free_queue/build
+"test_michael_scott_queue" start time: Dec 04 22:59 CST
+Output:
+----------------------------------------------------------
+MichaelScottQueue basic test passed
+test_michael_scott_queue: PASS (100000 ids, each consumed exactly once)
+<end of output>
+Test time =   0.04 sec
+----------------------------------------------------------
+Test Passed.
+"test_michael_scott_queue" end time: Dec 04 22:59 CST
+"test_michael_scott_queue" time elapsed: 00:00:00
+----------------------------------------------------------
+
+End testing: Dec 04 22:59 CST
