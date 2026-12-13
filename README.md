@@ -11,9 +11,10 @@
 在用户态轮询收包、解析 Ethernet/IPv4/UDP/TCP/ICMP 并回显给发送端，同时实现 ARP
 应答器和 ICMP Echo Reply（支持 ping），使用 Makefile + pkg-config 构建。
 
-此外，`component/` 是池化结构与并发组件的学习分支，当前包含线程池、内存池、
-同步 / 异步 MySQL 连接池，以及用 CAS / 原子 / 内存序手写的无锁队列，
-与网络主线相对独立。
+此外，`component/` 是池化结构、用户态缓冲区与并发组件的学习分支，当前包含线程池、
+内存池、同步 / 异步 MySQL 连接池、用 CAS / 原子 / 内存序手写的无锁队列，以及
+从 `tcp_p2p` 抽出的用户态网络字节缓冲区。它们大多与网络主线相对独立，其中
+`user_net_buffer` 由 `tcp_p2p` 通过 CMake 链接复用。
 
 ---
 
@@ -24,7 +25,7 @@ cpp_internet_study/
 ├── netio/                        网络 IO
 │   ├── multi_io/                 [C++17] 完整的 Reactor 网络库 + HTTP 服务器
 │   ├── Mymulti_io/               [C++17] 对照 multi_io 手写的练习版（进行中）
-│   ├── tcp_p2p/                  [C11]   Reactor + TCP 点对点通信；可选 KV 服务器变体
+│   ├── tcp_p2p/                  [C11]   Reactor + TCP 点对点通信；收发缓冲抽离到 component/；可选 KV 服务器变体
 │   ├── udp_kcp/                  [C++17] 基于 KCP 的 UDP 聊天室
 │   └── io_uring/                 [C]     基于 liburing 的 TCP Echo Server（SQ/CQ 完成通知）
 ├── project/                      综合项目
@@ -32,11 +33,12 @@ cpp_internet_study/
 ├── coroutine/                    [C++17 / C] 基于 ucontext + epoll 的协程网络 I/O 框架
 │   └── NtyCo-master/             [C]     第三方 NtyCo 源码快照（参考实现，Makefile 构建）
 ├── test/                         [C]     TCP 回显服务器 QPS 压测客户端（多线程 / 多连接 / pipeline）
-├── component/                    池化结构与并发组件（非网络主线）
+├── component/                    组件与缓冲区（非网络主线）
 │   ├── threadpool/               [C11] 队列与线程池分离的有界阻塞线程池（CMake）
 │   ├── mempool/                  [C11] 固定大小块内存池：侵入式空闲链表 + chunk 扩容（CMake）
 │   ├── mysqlconnection/          [C++17] 同步 / 异步 MySQL 连接池（Linux/libmysqlclient）
-│   └── lock_free_queue/          [C++17] 自旋锁 + SPSC / MPMC 无锁队列（CAS / 内存序）
+│   ├── lock_free_queue/          [C++17] 自旋锁 + SPSC / MPMC 无锁队列（CAS / 内存序）
+│   └── user_net_buffer/          [C11] 用户态字节缓冲区：Original / Ring / Chain 三后端
 └── DPDK/                         DPDK 用户态协议栈
     └── Ustack/                   [C]     轮询 vmxnet3，解析 IPv4 + UDP/TCP，Makefile 构建
 ```
@@ -49,7 +51,7 @@ cpp_internet_study/
 |------|------|------|------|-----------|
 | [`netio/multi_io`](netio/multi_io/) | C++17 | Linux / Windows | CMake | select / poll / epoll 三种后端统一抽象，上面架 Reactor 的 `TcpServer`，再往上是自写的 HTTP 服务器 |
 | [`netio/Mymulti_io`](netio/Mymulti_io/) | C++17 | Linux | 暂无 | 不看原码、照着自己的理解重写 `multi_io`，用来检验是否真的掌握了 |
-| [`netio/tcp_p2p`](netio/tcp_p2p/) | C11 | Linux | CMake | 用 C 写的 epoll reactor，上面做一个**对等**的 TCP 通信程序，两端都能监听也能连接；同一份网络层还通过 `TCP_P2P_KVSTORE` 条件编译提供多客户端 KV 服务器变体 |
+| [`netio/tcp_p2p`](netio/tcp_p2p/) | C11 | Linux | CMake | 用 C 写的 epoll reactor，上面做一个**对等**的 TCP 通信程序，两端都能监听也能连接；收发缓冲抽离为 `component/user_net_buffer`，可选 Original / Ring / Chain 三后端；同一份网络层还通过 `TCP_P2P_KVSTORE` 条件编译提供多客户端 KV 服务器变体 |
 | [`netio/udp_kcp`](netio/udp_kcp/) | C++17 | Linux | CMake | 基于 skywind3000 的 KCP 实现的文字聊天室：昵称登录、群聊广播、心跳断线检测 |
 | [`netio/io_uring`](netio/io_uring/) | C | Linux（内核 ≥ 5.6） | gcc + 仓库内 liburing | 用 liburing 的 accept/recv/send 实现 TCP 回显；单次 shot 模型，演示 SQE/CQE、`user_data` 编码、短写与缓冲区生命周期 |
 | [`project/kvstore`](project/kvstore/) | C11 / C++17 | 核心跨平台；网络版 Linux | CMake（随 tcp_p2p 构建） | 行文本协议内存 KV 存储：`SET/GET/MOD/DEL`；存储层在可变长数组 / 红黑树 / 哈希表之间由 CMake 条件编译选择；核心可独立 stdin demo，也可接入 `netio/tcp_p2p` 的 epoll reactor 变成多客户端 TCP KV 服务器 |
@@ -60,6 +62,7 @@ cpp_internet_study/
 | [`component/mempool`](component/mempool/) | C11 | Windows / Linux | CMake | 固定大小块内存池：侵入式空闲链表、chunk 批量申请、对齐、扩容上限、统计；基础版单线程 |
 | [`component/mysqlconnection`](component/mysqlconnection/) | C++17 | Linux | CMake | 同步 + 异步 MySQL 连接池：RAII 借还、健康检查、空闲回收、有界任务队列、future/回调、统计；当前提供静态库 |
 | [`component/lock_free_queue`](component/lock_free_queue/) | C++17 | Windows / Linux | CMake | 自旋锁 + SPSC / Vyukov 有界 MPMC / Michael–Scott 无界 MPMC：CAS、原子性与内存序学习；header-only，非生产级 |
+| [`component/user_net_buffer`](component/user_net_buffer/) | C11 | Windows / Linux（核心）；tcp_p2p 联调仅 Linux | CMake | 从 `tcp_p2p` 抽出的字节缓冲区静态库：Original / Ring / Chain 三后端、扩缩容、非阻塞 recv/send 的半包与短写支持；已在 tcp_p2p 中联调通过，非生产级 |
 | [`DPDK/Ustack`](DPDK/Ustack/) | C | Linux（VMware 虚拟机） | Makefile | DPDK 24.11.7 接管 vmxnet3，轮询收包，解析 Ethernet/IPv4/UDP/TCP/ICMP，打印 payload 并回显；实现 ARP 应答器和 ICMP Echo Reply（ping）；含大页、vfio、VMnet、ARP 动态解析的完整排错记录 |
 
 > `coroutine/` 目录还保留了 `setjmp/longjmp` 与 `ucontext` 的最小实验，作为理解协程切换的前置材料，详见它自己的 README。
@@ -68,9 +71,9 @@ cpp_internet_study/
 > `NtyCo-master/` 是原样保留的第三方 C 参考实现（`dlsym` hook libc、调度器共享栈、红黑树定时器）。
 > 两者解决同一个问题，取舍不同，详见各自的 README。
 
-### 池化与并发组件（`component/`）
+### 组件与缓冲区（`component/`）
 
-`component/` 与网络主线相对独立，关注资源复用与并发调度：
+`component/` 与网络主线相对独立，关注资源复用、缓冲区管理与并发调度：
 
 - [`component/threadpool`](component/threadpool/)：有界阻塞队列 + 固定工作线程池，
   mutex/条件变量、背压、优雅/立即关闭、pending 统计；Linux/pthread。
@@ -82,11 +85,18 @@ cpp_internet_study/
 - [`component/lock_free_queue`](component/lock_free_queue/)：自旋锁与三种无锁队列
   （SPSC 环形、Vyukov 有界 MPMC、Michael–Scott 无界 MPMC），用 `try_push/try_pop`
   对照线程池的阻塞队列，重点学习 CAS、原子性和内存序；header-only，跨平台。
+- [`component/user_net_buffer`](component/user_net_buffer/)：从 `netio/tcp_p2p`
+  的 `peer` 收发路径抽出的字节缓冲区静态库，提供 Original / Ring / Chain 三种
+  后端，学习环形缓冲、链式分块、扩缩容、非阻塞 `recv/send` 的半包和短写处理；
+  三种后端一次构建选一种，通过 `/status` 观察容量和扩缩容统计。三种后端均已
+  在 `tcp_p2p` 中完成构建与基础收发验证。
 
 详细设计见 [`component/README.md`](component/README.md)；MySQL 连接池的 API、构建和
 手工验证见 [`component/mysqlconnection/README.md`](component/mysqlconnection/README.md)；
 无锁队列的学习路线、内存序推导与验证方法见
-[`component/lock_free_queue/README.md`](component/lock_free_queue/README.md)。
+[`component/lock_free_queue/README.md`](component/lock_free_queue/README.md)；
+用户态缓冲区的 API、三后端对比和 `tcp_p2p` 联调见
+[`component/user_net_buffer/README.md`](component/user_net_buffer/README.md)。
 
 ---
 
@@ -253,11 +263,12 @@ cmake -S . -B build
 cmake --build build -j
 ```
 
-`component/` 下的 `threadpool`、`mempool`、`mysqlconnection`、`lock_free_queue`
-也在各自子目录用同样的 CMake 命令构建；其中 `threadpool` 和 `mysqlconnection`
-需要 Linux + pthread，`mysqlconnection` 还需要 libmysqlclient / libmariadb 开发包
-和可访问的 MySQL 服务端，`mempool` 与 `lock_free_queue` 在 Windows/Linux 均可
-构建。`mysqlconnection` 当前构建产物是静态库 `libmysqlpool.a`，没有独立的 demo
+`component/` 下的 `threadpool`、`mempool`、`mysqlconnection`、`lock_free_queue`、
+`user_net_buffer` 也在各自子目录用同样的 CMake 命令构建；其中 `threadpool` 和
+`mysqlconnection` 需要 Linux + pthread，`mysqlconnection` 还需要
+libmysqlclient / libmariadb 开发包和可访问的 MySQL 服务端，`mempool`、
+`lock_free_queue` 与 `user_net_buffer` 的核心在 Windows/Linux 均可构建。
+`mysqlconnection` 当前构建产物是静态库 `libmysqlpool.a`，没有独立的 demo
 可执行文件；`lock_free_queue` 是纯头文件库，测试用 `ctest` 运行：
 
 ```bash
@@ -265,6 +276,28 @@ cd component/lock_free_queue
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build -j
 ctest --test-dir build --output-on-failure
+```
+
+`user_net_buffer` 是静态库，一次配置只能选择一种缓冲区后端；三种后端分别构建：
+
+```bash
+cd component/user_net_buffer
+cmake -S . -B build-orig  -DUNB_BUFFER_BACKEND=original
+cmake --build build-orig  -j
+cmake -S . -B build-ring  -DUNB_BUFFER_BACKEND=ring
+cmake --build build-ring  -j
+cmake -S . -B build-chain -DUNB_BUFFER_BACKEND=chain
+cmake --build build-chain -j
+```
+
+它由 `tcp_p2p` 通过 `add_subdirectory` 引入；实际联调在
+`netio/tcp_p2p` 中完成，构建时同样传 `UNB_BUFFER_BACKEND`：
+
+```bash
+cd netio/tcp_p2p
+cmake -S . -B build-ring -DUNB_BUFFER_BACKEND=ring
+cmake --build build-ring -j
+./build-ring/tcp_p2p -l 9001
 ```
 
 `project/kvstore` 的核心不依赖网络，但存储层含 C++17 编译单元，不单独建顶层
@@ -288,7 +321,10 @@ cmake -S . -B build-kv-hash -DTCP_P2P_KVSTORE=ON -DKVSTORE_TABLE_BACKEND=hash
 cmake --build build-kv-hash -j
 ```
 
-基础版 `tcp_p2p` 仍然用原来的 `cmake -S . -B build` 构建，行为不变。
+基础版 `tcp_p2p` 仍然用原来的 `cmake -S . -B build` 构建；不传
+`UNB_BUFFER_BACKEND` 时使用 `original` 后端，行为与抽离缓冲区之前一致。
+`tcp_p2p` 已通过 `add_subdirectory` 链接 `component/user_net_buffer`，因此
+CMake 最低版本按组件要求提升到 3.16。
 
 `coroutine` 在仓库根目录下，构建方式相同：
 
@@ -372,6 +408,7 @@ gcc -O2 -Wall -Wextra -pthread \
 | `component/mempool` | ✅ | ✅（C11，无 pthread） |
 | `component/mysqlconnection` | ✅（需 libmysqlclient / libmariadb + MySQL 服务端） | ❌（未验证） |
 | `component/lock_free_queue` | ✅（GCC/Clang，可开 TSan） | ✅（标准库实现；MSVC 未实测，TSan 不可用） |
+| `component/user_net_buffer` | ✅（三种后端 × 基础/KV 构建已验证） | ✅（C11 核心库；`tcp_p2p` 联调仅 Linux） |
 | `DPDK/Ustack` | ✅（仅 VMware Ubuntu 虚拟机） | ❌（需要 vfio、大页和 Linux DPDK 环境） |
 
 ### 常见命令
@@ -418,15 +455,16 @@ ip neigh show 10.10.10.100
 |----|------|
 | 系统 | Linux（`multi_io` 额外支持 Windows + MSVC；`coroutine` 依赖 glibc 的 `ucontext` 与 `epoll`；`netio/io_uring` 需要内核 ≥ 5.6） |
 | 编译器 | GCC / Clang，C++17 与 C11 |
-| 构建 | CMake ≥ 3.13（`tcp_p2p` 要求 ≥ 3.10，`component/mysqlconnection` 与 `component/lock_free_queue` 要求 ≥ 3.16）；`NtyCo-master` 与 `DPDK/Ustack` 使用 Make；`netio/io_uring` 使用 gcc + 仓库内 liburing；`test/` 使用 gcc + pthread |
-| 依赖 | 主线项目无第三方库。`udp_kcp` 自带的 `ikcp.c/h` 是 vendored 源码，不通过包管理器获取；`netio/io_uring` 的 `liburing-master`（v2.15）是随仓库提供的源码；`NtyCo-master` 的 WebSocket / MySQL / Redis 示例额外依赖 OpenSSL、libmysqlclient、hiredis；`test/` 只依赖 glibc 的 pthread/poll；`component/mysqlconnection` 额外依赖 libmysqlclient 或 libmariadb 开发包，以及可访问的 MySQL/MariaDB 服务端；`component/lock_free_queue` 只依赖标准库 `<atomic>` / `<thread>`，无第三方库 |
+| 构建 | CMake ≥ 3.13（`tcp_p2p`、`component/mysqlconnection`、`component/lock_free_queue` 与 `component/user_net_buffer` 要求 ≥ 3.16）；`NtyCo-master` 与 `DPDK/Ustack` 使用 Make；`netio/io_uring` 使用 gcc + 仓库内 liburing；`test/` 使用 gcc + pthread |
+| 依赖 | 主线项目无第三方库。`udp_kcp` 自带的 `ikcp.c/h` 是 vendored 源码，不通过包管理器获取；`netio/io_uring` 的 `liburing-master`（v2.15）是随仓库提供的源码；`NtyCo-master` 的 WebSocket / MySQL / Redis 示例额外依赖 OpenSSL、libmysqlclient、hiredis；`test/` 只依赖 glibc 的 pthread/poll；`component/mysqlconnection` 额外依赖 libmysqlclient 或 libmariadb 开发包，以及可访问的 MySQL/MariaDB 服务端；`component/lock_free_queue` 只依赖标准库 `<atomic>` / `<thread>`；`component/user_net_buffer` 只依赖 C 标准库，无第三方库 |
 | io_uring | Linux 内核 ≥ 5.6；构建前在 `netio/io_uring/liburing-master` 执行 `./configure && make -C src` |
 | DPDK | DPDK 24.11.7（`pkg-config libdpdk`），VMware 虚拟机，`vmxnet3` 网卡，vfio-pci + no-IOMMU + 大页 |
 
 > **测试环境说明**：当前开发机是 **Windows**，没有安装 WSL，也没有本地 Linux 工具链。
 > 源码在本机编写；`coroutine`、`tcp_p2p`、`udp_kcp`、`netio/io_uring`、`test` 等依赖
 > Linux 系统调用的项目，以及 `component/threadpool`、`component/mysqlconnection`、
-> `component/lock_free_queue`，统一在 **虚拟机中的 Linux** 上编译、运行和测试；
+> `component/lock_free_queue` 与 `component/user_net_buffer` 的 tcp_p2p 联调，
+> 统一在 **虚拟机中的 Linux** 上编译、运行和测试；
 > `mysqlconnection` 还需要在虚拟机中启动 MySQL/MariaDB 并准备测试库。
 > `netio/io_uring` 还要求虚拟机内核 ≥ 5.6 且未通过 seccomp 禁用 io_uring。
 > `test/` 的压测客户端同样在虚拟机中运行，并建议把服务端 stdout 重定向到

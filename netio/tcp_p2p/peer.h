@@ -7,6 +7,8 @@
 #include <stdbool.h>
 #include <netinet/in.h>
 
+#include "unb/peer_buffer.h"
+
 typedef enum {
   PEER_DISCONNECTED = 0,
   PEER_CONNECTIING,
@@ -25,16 +27,16 @@ typedef struct peer {
   uint32_t interest;  
      
   struct sockaddr_in peer_addr;
+
+#if defined(PEER_BUFFER_ORIGINAL)
+  /* 原始后端的固定接收数组；ring / chain 后端不需要 */
+  char recv_storage[BUFFER_SIZE];
+#endif
+
+  peer_buffer_t recv_buf;
+  peer_buffer_t send_buf;
   
-  char recv_buff[BUFFER_SIZE];
-  size_t recv_len;
-
-  size_t send_len;
-  size_t send_sent;
-  size_t send_cap;
-  char *send_buff;
-
-#ifdef TCP_P2P_KVSTORE
+  #ifdef TCP_P2P_KVSTORE
   struct peer *next;
   bool discarding;
 #endif

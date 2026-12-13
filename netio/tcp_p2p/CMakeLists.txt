@@ -28,6 +28,19 @@ set(CMAKE_C_FLAGS_DEBUG   "-O0 -g3 -DDEBUG")
 set(CMAKE_C_FLAGS_RELEASE "-O2 -DNDEBUG")
 set(CMAKE_C_FLAGS_RELWITHDEBINFO "-O2 -g")
 
+# ---- 引入独立的用户态缓冲区组件 ----
+# 注意：UNB_BUFFER_BACKEND 必须在这里定义成 CACHE 变量，
+# add_subdirectory 中的同名 set(... CACHE ...) 不会覆盖它。
+set(UNB_BUFFER_BACKEND "original" CACHE STRING
+    "user_net_buffer backend: original | ring | chain")
+set_property(CACHE UNB_BUFFER_BACKEND
+             PROPERTY STRINGS original ring chain)
+
+add_subdirectory(
+    "${CMAKE_CURRENT_SOURCE_DIR}/../../component/user_net_buffer"
+    "${CMAKE_CURRENT_BINARY_DIR}/user_net_buffer"
+)
+
 # ---- 基础版可执行文件 ----
 add_executable(${PROJECT_NAME}
     main.c
@@ -38,6 +51,12 @@ add_executable(${PROJECT_NAME}
 # 头文件搜索路径（方便 #include "reactor.h" 之类的写法）
 target_include_directories(${PROJECT_NAME}
     PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}
+)
+
+# user_net_buffer 的 PUBLIC include 路径和 PUBLIC 编译宏
+# 会通过这次链接自动传给 tcp_p2p。
+target_link_libraries(${PROJECT_NAME} PRIVATE
+    user_net_buffer
 )
 
 # ---- KV 服务器版本（条件编译）----
@@ -68,6 +87,7 @@ if(TCP_P2P_KVSTORE)
 
     target_link_libraries(tcp_p2p_kv PRIVATE
         kvstore_core
+        user_net_buffer
     )
 
     # 新增：kvstore_core 含 C++ 编译单元，链接时使用 C++ 链接器

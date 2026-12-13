@@ -1,8 +1,10 @@
-# component —— 池化结构与并发组件学习
+# component —— 池化结构、缓冲区与并发组件学习
 
-记录用 C/C++ 实现和学习各种“池”的结构与并发模式，以及与之对照的并发原语。
-与 `netio/` 的网络 IO 主线不同，这里关注的是**资源复用与并发调度**：
-线程池、内存池、连接池、对象池，以及用 CAS / 原子 / 内存序手写的无锁队列。
+记录用 C/C++ 实现和学习各种“池”的结构与并发模式、用户态字节缓冲区，
+以及与之对照的并发原语。大多数组件与 `netio/` 的网络 IO 主线相对独立；
+`user_net_buffer` 则是从 `tcp_p2p` 抽出、又被 `tcp_p2p` 复用的共享缓冲区。
+这里关注的是**资源复用、缓冲区管理与并发调度**：线程池、内存池、连接池、
+对象池、用户态网络字节缓冲区，以及用 CAS / 原子 / 内存序手写的无锁队列。
 
 池化的核心问题可以概括为：
 
@@ -21,7 +23,8 @@ component/
 ├── threadpool/       [C11] 有界阻塞队列 + 固定工作线程池（Linux/pthread）
 ├── mempool/          [C11] 固定大小块内存池 + 侵入式空闲链表（Windows/Linux）
 ├── mysqlconnection/  [C++17] 同步 / 异步 MySQL 连接池（Linux/libmysqlclient）
-└── lock_free_queue/  [C++17] 自旋锁 + SPSC / MPMC 无锁队列（CAS / 内存序，跨平台）
+├── lock_free_queue/  [C++17] 自旋锁 + SPSC / MPMC 无锁队列（CAS / 内存序，跨平台）
+└── user_net_buffer/  [C11] 用户态字节缓冲区：Original / Ring / Chain 三后端（CMake）
 ```
 
 ---
@@ -34,6 +37,7 @@ component/
 | [`mempool/`](mempool/) | C11 | Windows / Linux | CMake | 固定大小块内存池：侵入式空闲链表、chunk 批量申请、对齐、扩容上限、统计；基础版单线程 |
 | [`mysqlconnection/`](mysqlconnection/) | C++17 | Linux | CMake | 同步 + 异步 MySQL 连接池：RAII 借还、健康检查、空闲回收、有界任务队列、future/回调、统计；当前提供静态库 |
 | [`lock_free_queue/`](lock_free_queue/) | C++17 | Windows / Linux | CMake | 自旋锁 + SPSC 环形队列 + Vyukov 有界 MPMC + Michael–Scott 无界 MPMC：CAS、原子性、内存序学习；header-only，非生产级 |
+| [`user_net_buffer/`](user_net_buffer/) | C11 | Windows / Linux（核心）；tcp_p2p 集成仅 Linux | CMake | 从 `netio/tcp_p2p` 抽离的字节缓冲区静态库：Original / Ring / Chain 三后端、扩缩容、非阻塞 recv/send 的半包与短写支持；已在 tcp_p2p 中联调通过，非生产级 |
 
 详细设计、API、并发分析和测试方法见各自的 README：
 
@@ -41,6 +45,7 @@ component/
 - [`mempool/README.md`](mempool/README.md)
 - [`mysqlconnection/README.md`](mysqlconnection/README.md)
 - [`lock_free_queue/README.md`](lock_free_queue/README.md)
+- [`user_net_buffer/README.md`](user_net_buffer/README.md)
 
 ---
 
@@ -96,10 +101,41 @@ ctest --test-dir build --output-on-failure
 Windows 下用 MSVC / Visual Studio 生成器构建时，构建和测试命令要加
 `--config Release` / `-C Release`。
 
-> `mempool` 与 `lock_free_queue` 不依赖 POSIX 专用接口，Windows 下也可以用
-> CMake/Visual Studio 构建；`lock_free_queue` 的 TSan 选项仅在 GCC/Clang 下可用。
-> `threadpool` 与 `mysqlconnection` 依赖 POSIX pthread，建议在 Linux 虚拟机或
-> WSL 中运行。
+### user_net_buffer
+
+```bash
+cd user_net_buffer
+
+# 三种缓冲区后端分别构建；静态库一次只能选一种
+cmake -S . -B build-orig  -DUNB_BUFFER_BACKEND=original
+cmake --build build-orig  -j
+
+cmake -S . -B build-ring  -DUNB_BUFFER_BACKEND=ring
+cmake --build build-ring  -j
+
+cmake -S . -B build-chain -DUNB_BUFFER_BACKEND=chain
+cmake --build build-chain -j
+```
+
+产物是静态库，本身没有 demo；实际联调在
+[`../netio/tcp_p2p/`](../netio/tcp_p2p/) 中进行：
+
+```bash
+cd ../../netio/tcp_p2p
+cmake -S . -B build-ring -DUNB_BUFFER_BACKEND=ring
+cmake --build build-ring -j
+./build-ring/tcp_p2p -l 9001
+```
+
+三种后端均已完成构建与基础收发验证；`peer.c` 通过
+`peer_buffer_t recv_buf/send_buf` 使用该库，`/status` 会显示当前后端与扩缩容统计。
+后续修改缓冲区或 `peer.c` 时，仍应分别构建、运行三种后端做回归。
+
+> `mempool`、`lock_free_queue` 与 `user_net_buffer` 的核心不依赖 POSIX 专用接口，
+> Windows 下也可以用 CMake/Visual Studio 构建；`lock_free_queue` 的 TSan 选项
+> 仅在 GCC/Clang 下可用。`threadpool` 与 `mysqlconnection` 依赖 POSIX pthread，
+> 建议在 Linux 虚拟机或 WSL 中运行；`user_net_buffer` 与 `tcp_p2p` 的联调也在
+> Linux 虚拟机中进行。
 
 ---
 
@@ -167,6 +203,24 @@ Windows 下用 MSVC / Visual Studio 生成器构建时，构建和测试命令�
 - **验证**：自写 CHECK 断言 + CTest；4 个测试覆盖计数、SPSC FIFO、MPMC 恰好一次
   消费；Linux 下可开 ThreadSanitizer。
 
+### user_net_buffer
+
+- **定位**：从 `netio/tcp_p2p` 的 `peer` 收发路径抽出的独立 C11 静态库，
+  只依赖 `malloc/memcpy/memmove/memchr`，不依赖 `peer.h`、`reactor.h` 或 socket。
+- **字节而非消息**：缓冲区只保存字节；`\n` 切行、半包/粘包处理仍留在
+  `peer.c` 的 `peer_process_lines()`，避免把协议逻辑耦合进存储结构。
+- **三后端**：`PEER_BUFFER_ORIGINAL`（旧的定长 recv + 动态 send）、
+  `PEER_BUFFER_RING`（连续环形缓冲）、`PEER_BUFFER_CHAIN`（分块链）。
+- **扩缩容**：Ring 按 2 倍扩容、低水位缩容并带迟滞；Chain 追加新块不搬旧数据，
+  消费后释放空块，低水位时压缩；Original 保持旧行为。
+- **非阻塞收发**：`peer_buffer_writable/commit` 支持 `recv` 直接写入，
+  `peer_buffer_readable_span/consume` 支持 `send` 短写后只消费已发字节。
+- **布局一致性**：`peer_t` 内嵌 `peer_buffer_t`，后端宏必须由组件以 `PUBLIC`
+  方式传播给 `tcp_p2p`，不能在两个目标上各定义一次。
+- **验证**：没有独立测试框架；三种后端 × 基础/KV 的构建与拆包、粘包、长行、
+  `/disconnect`、KV 冒烟测试已通过；后续修改按组件 README 的回归清单执行，
+  ASan/UBSan 作为建议的额外检查项。
+
 ---
 
 ## 环境要求
@@ -177,9 +231,12 @@ Windows 下用 MSVC / Visual Studio 生成器构建时，构建和测试命令�
   `libmysqlclient` 或 `libmariadb` 开发包，以及可访问的 MySQL/MariaDB 服务端。
 - **lock_free_queue**：Windows / Linux、CMake ≥ 3.16、支持 C++17 的编译器；
   只用标准库 `<atomic>` / `<thread>`，无外部依赖；TSan 需 GCC/Clang。
+- **user_net_buffer**：Windows / Linux、CMake ≥ 3.16、支持 C11 的编译器；
+  核心只依赖 C 标准库，无外部依赖；与 `netio/tcp_p2p` 的联调仅 Linux。
 - 当前开发机是 Windows，没有 WSL；threadpool、mysqlconnection 与 lock_free_queue
   在 Linux 虚拟机中编译和验证；mempool 可在 Windows 或 Linux 下构建，
-  lock_free_queue 的代码也不依赖 POSIX，面向 Windows / Linux 双平台。
+  lock_free_queue 与 user_net_buffer 的核心也不依赖 POSIX，面向 Windows / Linux
+  双平台；user_net_buffer 的 tcp_p2p 集成测试仍在 Linux 虚拟机中进行。
 
 ---
 
@@ -196,3 +253,7 @@ Windows 下用 MSVC / Visual Studio 生成器构建时，构建和测试命令�
   退避与 `pause` 优化，以及与 `threadpool` 阻塞队列的吞吐 / CPU 占用对比实验。
 - 无锁队列与线程池结合：用 `try_push/try_pop` 替换阻塞任务队列，观察任务延迟分布。
 - 任务优先级、延迟任务、任务取消与 cleanup 回调。
+- 缓冲区单元测试：为 Ring/Chain 增加随机 oracle、CTest 和 ASan/TSan。
+- ChainBuffer 的 `writev`/`sendmsg` 分散发送，减少跨块 gather 拷贝。
+- RingBuffer 改为 2 的幂容量 + mask，并比较 `% cap` 与位运算的差异。
+- 把 `user_net_buffer` 接入 `multi_io` 或 `io_uring` 的连接对象，复用同一套收发缓冲。

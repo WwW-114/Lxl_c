@@ -20,6 +20,7 @@
 #endif
 
 #define PEER_SEND_INIT_CAP 1024
+#define PEER_RECV_INIT_CAP 1024
 #define PEER_SEND_MAX_CAP (1024 * 1024)
 #define PEER_DRAIN_MAX (512 * 1024) /*关掉连接之前最多能读取的数据*/
 
@@ -40,6 +41,7 @@ static const char KV_ERR_INTERNAL[] = "-ERR INTERNAL internal error";
 #endif
 
 //前向声明
+static int peer_process_lines(peer_node_t *node, peer_t *conn);
 static void handle_accept(reactor_t *reactor, int fd, uint32_t events, void *arg);
 
 #ifndef TCP_P2P_KVSTORE
@@ -107,7 +109,7 @@ void peer_node_destory(peer_node_t *node) {
 }
 
 static peer_t* peer_alloc(peer_node_t *node) {
-  peer_t *conn = calloc(1, sizeof(peer_t));
+  peer_t *conn = (peer_t*)calloc(1, sizeof(peer_t));
   if(!conn) return NULL;
 
   conn->node = node;
@@ -115,6 +117,33 @@ static peer_t* peer_alloc(peer_node_t *node) {
   conn->state = PEER_DISCONNECTED;
   conn->fd = -1;
 
+#if defined(PEER_BUFFER_ORIGINAL)
+  if(peer_buffer_init_recv(&conn->recv_buf,
+                           conn->recv_storage,
+                           sizeof(conn->recv_storage),
+                           PEER_RECV_INIT_CAP,
+                           BUFFER_SIZE) < 0) {
+    free(conn);
+    return NULL;
+  }
+#else
+  if(peer_buffer_init_recv(&conn->recv_buf,
+                           NULL, 0,
+                           PEER_RECV_INIT_CAP,
+                           BUFFER_SIZE) < 0) {
+    free(conn);
+    return NULL;
+  }
+#endif
+
+  if(peer_buffer_init_send(&conn->send_buf,
+                           PEER_SEND_INIT_CAP,
+                           PEER_SEND_MAX_CAP) < 0) {
+    peer_buffer_destroy(&conn->recv_buf);
+    free(conn);
+    return NULL;
+  }
+  
   return conn;
 }
 
@@ -180,9 +209,9 @@ static void peer_close(peer_node_t *node, peer_t *conn, const char* reason) {
 #ifdef TCP_P2P_KVSTORE
   peer_list_remove(node, conn);
 #endif
-  
   if(node->conn == conn) node->conn = NULL;
-  free(conn->send_buff);
+  peer_buffer_destroy(&conn->send_buf);
+  peer_buffer_destroy(&conn->recv_buf);
   free(conn);
 
 #ifdef TCP_P2P_KVSTORE
@@ -204,7 +233,7 @@ static void peer_flush_conn(peer_t *conn) {
     return;
   }
 
-  for(int i = 0; i < 5 && conn->send_sent < conn->send_len; ++i) {
+  for(int i = 0; i < 5 && (int)peer_buffer_readable(&conn->send_buf) < 0; ++i) {
     fd_set write_fd;
     FD_ZERO(&write_fd);
     FD_SET(conn->fd, &write_fd);
@@ -236,11 +265,113 @@ static void peer_flush_before_exit(peer_node_t *node) {
 #endif
 }
 
+/*
+ * 从 recv_buff 中取出所有完整行并分派。
+ * 返回 0 成功；返回 -1 表示连接已经被关闭/释放，
+ * 调用者必须立即返回，不能再访问 conn。
+ */
+static int peer_process_lines(peer_node_t *node, peer_t *conn) {
+  char line[BUFFER_SIZE + 1];
+
+#ifdef TCP_P2P_KVSTORE
+  if(conn->discarding) {
+    size_t nl = peer_buffer_find(&conn->recv_buf, '\n');
+
+    if(nl == (size_t)-1) {
+      /* 还没等到换行，整段丢弃，避免长行继续占内存 */
+      peer_buffer_clear(&conn->recv_buf);
+      return 0;
+    }
+
+    if(peer_buffer_consume(&conn->recv_buf, nl + 1) < 0) {
+      peer_close(node, conn, "recv consume failed");
+      return -1;
+    }
+
+    conn->discarding = false;
+  }
+#endif
+
+  for(;;) {
+    size_t nl = peer_buffer_find(&conn->recv_buf, '\n');
+    if(nl == (size_t)-1) break;
+
+    size_t line_len = nl;
+    if(line_len > BUFFER_SIZE) line_len = BUFFER_SIZE;
+
+    size_t got = peer_buffer_peek(&conn->recv_buf, 0, line, line_len);
+    if(got != line_len) {
+      peer_close(node, conn, "recv peek failed");
+      return -1;
+    }
+
+    line[line_len] = '\0';
+
+#ifdef TCP_P2P_KVSTORE
+    if(line_len > 0 && line[line_len - 1] == '\r') {
+      line_len--;
+      line[line_len] = '\0';
+    }
+
+    if(memchr(line, '\0', line_len) != NULL) {
+      if(peer_send_to(conn, KV_ERR_NUL,
+                      sizeof(KV_ERR_NUL) - 1) < 0) {
+        return -1;   /* conn 可能已被释放 */
+      }
+    } else if(line_len == 0) {
+      /* 空行忽略 */
+    } else if(line_len > (size_t)KVSTORE_REQUEST_MAX) {
+      if(peer_send_to(conn, KV_ERR_TOOLONG,
+                      sizeof(KV_ERR_TOOLONG) - 1) < 0) {
+        return -1;
+      }
+    } else {
+      char resp[KVSTORE_RESPONSE_MAX];
+      size_t resp_len = 0;
+
+      int rc = kvstore_handle_request(line, line_len,
+                                      resp, sizeof(resp),
+                                      &resp_len);
+
+      if(rc < 0) {
+        if(peer_send_to(conn, KV_ERR_INTERNAL,
+                        sizeof(KV_ERR_INTERNAL) - 1) < 0) {
+          return -1;
+        }
+      } else if(resp_len > 0) {
+        if(peer_send_to(conn, resp, resp_len) < 0) {
+          return -1;
+        }
+      }
+    }
+#else
+    printf("[Received] %.*s\n", (int)line_len, line);
+    fflush(stdout);
+#endif
+
+    if(peer_buffer_consume(&conn->recv_buf, nl + 1) < 0) {
+      peer_close(node, conn, "recv consume failed");
+      return -1;
+    }
+  }
+
+  peer_buffer_maybe_shrink(&conn->recv_buf);
+  return 0;
+}
+
 static int do_read(peer_node_t *node, peer_t *conn) {
   for(;;) {
-    size_t space = sizeof(conn->recv_buff) - conn->recv_len - 1;
+    size_t space = 0;
+    char *ptr = peer_buffer_writable(&conn->recv_buf, &space);
 
-    if(space == 0) {
+    if(!ptr || space == 0) {
+      size_t avail = peer_buffer_readable(&conn->recv_buf);
+
+      if(avail == 0) {
+        peer_close(node, conn, "receive buffer unavailable");
+        return -1;
+      }
+
 #ifdef TCP_P2P_KVSTORE
       if(!conn->discarding) {
         if(peer_send_to(conn, KV_ERR_TOOLONG,
@@ -250,114 +381,39 @@ static int do_read(peer_node_t *node, peer_t *conn) {
         conn->discarding = true;
       }
 
-      conn->recv_len = 0;
-      conn->recv_buff[0] = '\0';
-      space = sizeof(conn->recv_buff) - 1;
+      /* 清空当前缓冲区，后续再丢到下一个换行 */
+      peer_buffer_clear(&conn->recv_buf);
+      continue;
 #else
+      char *tmp = (char*)malloc(avail + 1);
+      if(!tmp) {
+        peer_close(node, conn, "out of memory");
+        return -1;
+      }
+
+      size_t got = peer_buffer_peek(&conn->recv_buf, 0, tmp, avail);
+      tmp[got] = '\0';
+
       printf("[Warning] Buffer full, processing as message\n");
-      printf("[Received] %.*s\n", (int)conn->recv_len,
-             conn->recv_buff);
+      printf("[Received] %.*s\n", (int)got, tmp);
       fflush(stdout);
 
-      conn->recv_len = 0;
-      conn->recv_buff[0] = '\0';
-      space = sizeof(conn->recv_buff) - 1;
+      free(tmp);
+      peer_buffer_clear(&conn->recv_buf);
+      continue;
 #endif
     }
 
-    ssize_t n = read(conn->fd,
-                     conn->recv_buff + conn->recv_len, space);
+    ssize_t n = read(conn->fd, ptr, space);
 
     if(n > 0) {
-      conn->recv_len += (size_t)n;
-      conn->recv_buff[conn->recv_len] = '\0';
-
-#ifdef TCP_P2P_KVSTORE
-      if(conn->discarding) {
-        char *nl = (char*)memchr(conn->recv_buff, '\n',
-                                 conn->recv_len);
-
-        if(nl == NULL) {
-          conn->recv_len = 0;
-          conn->recv_buff[0] = '\0';
-          continue;
-        }
-
-        size_t drop = (size_t)(nl - conn->recv_buff) + 1;
-        size_t remain = conn->recv_len - drop;
-
-        if(remain > 0) {
-          memmove(conn->recv_buff, nl + 1, remain);
-        }
-
-        conn->recv_len = remain;
-        conn->recv_buff[remain] = '\0';
-        conn->discarding = false;
+      if(peer_buffer_commit(&conn->recv_buf, (size_t)n) < 0) {
+        peer_close(node, conn, "recv commit failed");
+        return -1;
       }
-#endif
 
-      char *newline;
-
-      while((newline = (char*)memchr(conn->recv_buff, '\n',
-                                     conn->recv_len)) != NULL) {
-#ifdef TCP_P2P_KVSTORE
-        size_t line_len = (size_t)(newline - conn->recv_buff);
-
-        if(line_len > 0 &&
-           conn->recv_buff[line_len - 1] == '\r') {
-          line_len--;
-        }
-
-        conn->recv_buff[line_len] = '\0';
-
-        if(memchr(conn->recv_buff, '\0', line_len) != NULL) {
-          if(peer_send_to(conn, KV_ERR_NUL,
-                          sizeof(KV_ERR_NUL) - 1) < 0) {
-            return -1;
-          }
-        } else if(line_len == 0) {
-          /* 空行忽略 */
-        } else if(line_len > (size_t)KVSTORE_REQUEST_MAX) {
-          if(peer_send_to(conn, KV_ERR_TOOLONG,
-                          sizeof(KV_ERR_TOOLONG) - 1) < 0) {
-            return -1;
-          }
-        } else {
-          char resp[KVSTORE_RESPONSE_MAX];
-          size_t resp_len = 0;
-
-          int rc = kvstore_handle_request(conn->recv_buff,
-                                          line_len,
-                                          resp, sizeof(resp),
-                                          &resp_len);
-
-          if(rc < 0) {
-            if(peer_send_to(conn, KV_ERR_INTERNAL,
-                            sizeof(KV_ERR_INTERNAL) - 1) < 0) {
-              return -1;
-            }
-          } else if(resp_len > 0) {
-            if(peer_send_to(conn, resp, resp_len) < 0) {
-              return -1;
-            }
-          }
-        }
-#else
-        printf("[Received] %.*s\n",
-               (int)(newline - conn->recv_buff),
-               conn->recv_buff);
-        fflush(stdout);
-#endif
-
-        size_t remaining = conn->recv_len -
-                           (size_t)(newline - conn->recv_buff + 1);
-
-        if(remaining > 0) {
-          memmove(conn->recv_buff, newline + 1, remaining);
-        }
-
-        conn->recv_len = remaining;
-        conn->recv_buff[conn->recv_len] = '\0';
+      if(peer_process_lines(node, conn) < 0) {
+        return -1;
       }
 
       continue;
@@ -380,11 +436,19 @@ static int do_read(peer_node_t *node, peer_t *conn) {
 }
 
 static int do_write(peer_node_t *node, peer_t *conn) {
-  while(conn->send_sent < conn->send_len) {
-    ssize_t n = write(conn->fd, conn->send_buff + conn->send_sent, conn->send_len - conn->send_sent);
+  for(;;) {
+    size_t len = 0;
+    const char *data = peer_buffer_readable_span(&conn->send_buf, &len);
+
+    if(!data || len == 0) break;
+
+    ssize_t n = write(conn->fd, data, len);
 
     if(n > 0) {
-      conn->send_sent += n;
+      if(peer_buffer_consume(&conn->send_buf, (size_t)n) < 0) {
+        peer_close(node, conn, "send buffer consume failed");
+        return -1;
+      }
       continue;
     }
 
@@ -404,16 +468,15 @@ static int do_write(peer_node_t *node, peer_t *conn) {
     return -1;
   }
 
-  conn->send_len = 0;
-  conn->send_sent = 0;
+  peer_buffer_maybe_shrink(&conn->send_buf);
 
   peer_update_interest(conn, EPOLLIN);
-  
+
   if(conn->closing) {
     peer_close(node, conn, "proactive close");
     return -1;
   }
-  
+
   return 0;
 }
 
@@ -443,21 +506,9 @@ static void reject_connect(int fd, const char *msg) {
 }
 
 static int peer_queue(peer_t *conn, const char *data, size_t length) {
-  if(conn->send_sent > 0) {
-    size_t remain = conn->send_len - conn->send_sent;
+  if(!conn || !data || length == (size_t)-1) return -1;
 
-    if(remain > 0) {
-      memcpy(conn->send_buff,
-             conn->send_buff + conn->send_sent, remain);
-    }
-
-    conn->send_len = remain;
-    conn->send_sent = 0;
-  }
-
-  size_t need = conn->send_len + length + 1;
-
-  if(need > PEER_SEND_MAX_CAP) {
+  if(!peer_buffer_can_accept(&conn->send_buf, length + 1)) {
 #ifdef TCP_P2P_KVSTORE
     fprintf(stderr, "[KV] send buffer full, closing connection\n");
     peer_close(conn->node, conn, "send buffer overflow");
@@ -470,40 +521,27 @@ static int peer_queue(peer_t *conn, const char *data, size_t length) {
 #endif
   }
 
-  if(need > conn->send_cap) {
-    size_t cap = conn->send_cap
-                     ? conn->send_cap
-                     : PEER_SEND_INIT_CAP;
-
-    while(cap <= need) {
-      cap *= 2;
-    }
-
-    if(cap > PEER_SEND_MAX_CAP) {
-      cap = PEER_SEND_MAX_CAP;
-    }
-
-    char *new_send_buff = realloc(conn->send_buff, cap);
-
-    if(!new_send_buff) {
+  if(peer_buffer_append(&conn->send_buf, data, length) < 0) {
 #ifdef TCP_P2P_KVSTORE
-      fprintf(stderr, "[KV] out of memory, closing connection\n");
-      peer_close(conn->node, conn,
-                 "send buffer allocation failed");
-      return -1;
+    fprintf(stderr, "[KV] out of memory, closing connection\n");
+    peer_close(conn->node, conn,
+               "send buffer allocation failed");
+    return -1;
 #else
-      fprintf(stderr, "[Error] 内存不足，本条消息未发送\n");
-      return -1;
+    fprintf(stderr, "[Error] 内存不足，本条消息未发送\n");
+    return -1;
 #endif
-    }
-
-    conn->send_cap = cap;
-    conn->send_buff = new_send_buff;
   }
 
-  memcpy(conn->send_buff + conn->send_len, data, length);
-  conn->send_len += length;
-  conn->send_buff[conn->send_len++] = '\n';
+  if(peer_buffer_append(&conn->send_buf, "\n", 1) < 0) {
+#ifdef TCP_P2P_KVSTORE
+    peer_close(conn->node, conn,
+               "send buffer allocation failed");
+#else
+    fprintf(stderr, "[Error] 追加换行失败\n");
+#endif
+    return -1;
+  }
 
   return do_write(conn->node, conn);
 }
@@ -855,7 +893,7 @@ int peer_node_disconnect(peer_node_t *node) {
   }
 
   printf("[Node] 仍有 %zu 字节待发送，写完即断开...\n",
-         conn->send_len - conn->send_sent);
+         peer_buffer_readable(&conn->send_buf));
   fflush(stdout);
 
   return 0;
@@ -903,13 +941,34 @@ void peer_node_status(const peer_node_t *node) {
   }
 
   const char *dir = conn->inbound ? "入向" : "出向";
-  inet_ntop(AF_INET, &conn->peer_addr.sin_addr,
+  inet_ntop(AF_INET, conn->peer_addr.sin_addr,
             buf, sizeof(buf));
   int port = ntohs((uint16_t)conn->peer_addr.sin_port);
 
   printf("[KV] 最近客户端: %s:%d（%s，待发 %zu 字节）\n",
          buf, port, dir,
-         conn->send_len - conn->send_sent);
+         peer_buffer_readable(&conn->send_buf));
+
+  printf("[Buffer] %s recv readable=%zu cap=%zu blocks=%zu "
+         "grow=%zu shrink=%zu moved=%zu\n",
+         peer_buffer_kind(),
+         peer_buffer_readable(&conn->recv_buf),
+         peer_buffer_capacity(&conn->recv_buf),
+         peer_buffer_block_count(&conn->recv_buf),
+         peer_buffer_grow_count(&conn->recv_buf),
+         peer_buffer_shrink_count(&conn->recv_buf),
+         peer_buffer_bytes_moved(&conn->recv_buf));
+
+  printf("[Buffer] %s send readable=%zu cap=%zu blocks=%zu "
+         "grow=%zu shrink=%zu moved=%zu\n",
+         peer_buffer_kind(),
+         peer_buffer_readable(&conn->send_buf),
+         peer_buffer_capacity(&conn->send_buf),
+         peer_buffer_block_count(&conn->send_buf),
+         peer_buffer_grow_count(&conn->send_buf),
+         peer_buffer_shrink_count(&conn->send_buf),
+         peer_buffer_bytes_moved(&conn->send_buf));
+  
   fflush(stdout);
 #else
   peer_t *conn = node->conn;
@@ -934,12 +993,32 @@ void peer_node_status(const peer_node_t *node) {
       printf("[Node] 连接: %s %s:%d（%s，待发 %zu 字节）\n",
              conn->closing ? "正在断开" : "已连接",
              buf, port, dir,
-             conn->send_len - conn->send_sent);
+             peer_buffer_readable(&conn->send_buf));
       break;
     default:
       printf("[Node] 连接: 空闲\n");
       break;
   }
+
+   printf("[Buffer] %s recv readable=%zu cap=%zu blocks=%zu "
+         "grow=%zu shrink=%zu moved=%zu\n",
+         peer_buffer_kind(),
+         peer_buffer_readable(&conn->recv_buf),
+         peer_buffer_capacity(&conn->recv_buf),
+         peer_buffer_block_count(&conn->recv_buf),
+         peer_buffer_grow_count(&conn->recv_buf),
+         peer_buffer_shrink_count(&conn->recv_buf),
+         peer_buffer_bytes_moved(&conn->recv_buf));
+
+  printf("[Buffer] %s send readable=%zu cap=%zu blocks=%zu "
+         "grow=%zu shrink=%zu moved=%zu\n",
+         peer_buffer_kind(),
+         peer_buffer_readable(&conn->send_buf),
+         peer_buffer_capacity(&conn->send_buf),
+         peer_buffer_block_count(&conn->send_buf),
+         peer_buffer_grow_count(&conn->send_buf),
+         peer_buffer_shrink_count(&conn->send_buf),
+         peer_buffer_bytes_moved(&conn->send_buf));
 
   fflush(stdout);
 #endif

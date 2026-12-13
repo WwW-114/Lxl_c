@@ -11,8 +11,18 @@
 它和 [`../multi_io/`](../multi_io/) 解决的是同一个问题（事件循环 + 非阻塞 IO），
 但换了一种组织方式：**没有类、没有虚函数，用函数指针表做事件分发**。
 
+接收/发送缓冲区已从 `peer.c` 抽离为独立组件
+[`../../component/user_net_buffer/`](../../component/user_net_buffer/)：
+`peer_t` 只保存 `peer_buffer_t recv_buf` / `send_buf`，通过 `add_subdirectory`
+链接静态库。组件提供三种互斥后端，用 `UNB_BUFFER_BACKEND` 选择：
+
+- `original`：原来 peer 的定长接收数组 + 动态发送缓冲（默认）；
+- `ring`：连续环形缓冲区；
+- `chain`：分块链式缓冲区。
+
 - **平台**：仅 Linux（直接 `#include <sys/epoll.h>`）
-- **构建**：CMake；`-DTCP_P2P_KVSTORE=ON` 额外生成 `tcp_p2p_kv`
+- **构建**：CMake ≥ 3.16；`-DUNB_BUFFER_BACKEND=original|ring|chain` 选择缓冲区；
+  `-DTCP_P2P_KVSTORE=ON` 额外生成 `tcp_p2p_kv`
 - **规模**：基础版约 1100 行；KV 变体复用同一套网络层，协议/存储核心在 `project/kvstore/`
 
 ---
@@ -48,9 +58,16 @@ tcp_p2p/
 └── README.md
 ```
 
+`peer.c` 不再直接维护 `recv_buff` / `send_buff`，而是通过 `peer_buffer_t
+recv_buf` / `send_buf` 调用 `component/user_net_buffer` 的
+`peer_buffer_writable/commit/append/readable_span/consume/find/peek` 等接口。
+缓冲区实现不放在本目录，`CMakeLists.txt` 通过 `add_subdirectory` 引入
+`../../component/user_net_buffer` 并链接 `user_net_buffer`。
+
 KV 版额外链接 `../../project/kvstore` 的 `kvstore_core`，本目录不复制 KV
 协议代码。`peer.h` 中只有多客户端链表、超长行丢弃状态等字段受
-`TCP_P2P_KVSTORE` 保护。
+`TCP_P2P_KVSTORE` 保护；缓冲区后端由组件的 `PEER_BUFFER_*` 宏以 target
+级 `PUBLIC` 方式传播。
 
 ### `reactor.h` —— 事件分发
 
@@ -100,9 +117,13 @@ typedef struct peer {
   bool closing;              // 正在关闭：数据发完再真正 close
   uint32_t interest;         // 当前关注的事件（Read / Write 组合）
   struct sockaddr_in peer_addr;
-  char recv_buff[BUFFER_SIZE];
-  char *send_buff;           // 发送缓冲区：处理非阻塞 send 的部分写
-  size_t send_len, send_sent, send_cap;
+
+#if defined(PEER_BUFFER_ORIGINAL)
+  char recv_storage[BUFFER_SIZE];  // 仅 original 后端使用的固定接收数组
+#endif
+
+  peer_buffer_t recv_buf;    // 接收字节缓冲区
+  peer_buffer_t send_buf;    // 发送字节缓冲区：处理非阻塞 send 的部分写
 } peer_t;
 
 typedef struct peer_node {   // 一个「节点」= 一个监听 fd + 至多一条连接
@@ -120,7 +141,9 @@ typedef struct peer_node {   // 一个「节点」= 一个监听 fd + 至多一�
   `accept` 来的连接则直接就是 `PEER_CONNECTED`。
 - **`closing`**：`/disconnect` 不能立刻 `close`，否则发送缓冲区里没发完的数据就丢了。
   先置 `closing`，等 `do_write` 把队列清空再真正关闭（对应 `multi_io` 里的 `closing_` 集合）。
-- **`send_buff` 是堆上可增长的**，不像 `recv_buff` 是定长数组——因为待发数据量取决于业务。
+- **`recv_buf` / `send_buf` 由 `component/user_net_buffer` 提供**：original 后端
+  保留固定接收数组 + 动态发送缓冲的旧行为；ring / chain 后端分别使用环形缓冲和
+  分块链。`peer.c` 只调用统一的 `peer_buffer_*` 接口，不关心内部布局。
 
 ### `main.c` —— 交互外壳
 
@@ -149,6 +172,51 @@ cmake --build build -j
 ```
 
 CMake 配置摘要：C11、`-Wall -Wextra -Wpedantic`、默认 `Debug`（`-O0 -g3 -DDEBUG`）。
+`tcp_p2p` 通过 `add_subdirectory` 引入 `../../component/user_net_buffer`，
+因此要求 CMake ≥ 3.16。
+
+### 缓冲区后端
+
+`UNB_BUFFER_BACKEND` 选择 `component/user_net_buffer` 的实现，默认 `original`：
+
+```bash
+# 原始缓冲区：定长接收数组 + 动态发送缓冲，行为与抽离前一致
+cmake -S . -B build-orig -DUNB_BUFFER_BACKEND=original
+cmake --build build-orig -j
+
+# 连续环形缓冲区
+cmake -S . -B build-ring -DUNB_BUFFER_BACKEND=ring
+cmake --build build-ring -j
+
+# 分块链式缓冲区
+cmake -S . -B build-chain -DUNB_BUFFER_BACKEND=chain
+cmake --build build-chain -j
+```
+
+三种后端一次配置只能选一种；要对比就建三个 build 目录。`user_net_buffer`
+通过 `target_compile_definitions(... PUBLIC ...)` 把 `PEER_BUFFER_ORIGINAL` /
+`PEER_BUFFER_RING` / `PEER_BUFFER_CHAIN` 传给 `tcp_p2p` 和 `tcp_p2p_kv`，
+保证静态库与 `peer.c` 看到的 `peer_t` 布局一致。不要在本目录再手动定义这些宏。
+
+三种后端均已完成编译与基础收发验证。后续修改缓冲区或 `peer.c` 时，建议重新跑
+三种后端的基础/KV 构建，并覆盖拆包、粘包、长行、`/disconnect` 和 KV 命令。
+
+`peer_t` 在 `peer.h` 中只保存：
+
+```c
+#if defined(PEER_BUFFER_ORIGINAL)
+  char recv_storage[BUFFER_SIZE];
+#endif
+
+  peer_buffer_t recv_buf;
+  peer_buffer_t send_buf;
+```
+
+`do_read()` 通过 `peer_buffer_writable/commit` 把 `read()` 的结果写进接收缓冲，
+`peer_process_lines()` 用 `peer_buffer_find('\n')`、`peer_buffer_peek()` 和
+`peer_buffer_consume()` 切行；`peer_queue()` 用 `peer_buffer_append()` 追加
+数据 + 换行，`do_write()` 用 `peer_buffer_readable_span()` / `consume()`
+处理短写。`/status` 会输出当前后端、容量、块数和扩缩容统计。
 
 ### 用法
 
@@ -251,6 +319,9 @@ printf 'SET user:1 alice\nGET user:1\nMOD user:1 bob\nGET user:1\nDEL user:1\nGE
 - KV 模式下 `peer_node_t` 使用连接链表，默认最多 `KVSTORE_MAX_CLIENTS`（64）个客户端；
   基础模式仍然只维持一条连接并拒绝第二个入向连接。
 - KV 模式禁用主动连接 `/connect`，服务器只负责监听和响应。
+- `PEER_BUFFER_ORIGINAL` / `PEER_BUFFER_RING` / `PEER_BUFFER_CHAIN` 由
+  `component/user_net_buffer` 以 `PUBLIC` 编译定义传播，保证静态库与
+  `tcp_p2p` 对 `peer_t` 的布局一致；不要在 `tcp_p2p` 目标上重复定义。
 
 完整协议、限制、错误语义和数据表实现见
 [`../../project/kvstore/README.md`](../../project/kvstore/README.md)。
@@ -268,7 +339,7 @@ printf 'SET user:1 alice\nGET user:1\nMOD user:1 bob\nGET user:1\nDEL user:1\nGE
 | 回调存储 | `std::unordered_map<socket_t, ...>` | 以 fd 为下标的定长数组 |
 | 后端选择 | 运行期可切 select / poll / epoll | 固定 epoll |
 | 连接管理 | `std::unordered_map<socket_t, Connection>` | 基础版单个 `peer_t *conn`；KV 版连接链表（默认最多 64） |
-| 缓冲 | `std::vector<char>` 自动增长 | `char recv_buff[4096]` 定长 + `send_buff` 堆分配 |
+| 缓冲 | `std::vector<char>` 自动增长 | `peer_buffer_t recv_buf/send_buf`：Original / Ring / Chain 三后端可选 |
 | 业务入口 | 三个 `std::function` 回调 | 基础版 stdin 命令 + 直接打印；KV 版行协议 → `kvstore_handle_request()` |
 | 关闭时序 | `closing_` 集合 + `onWriteComplete` | `closing` 标志 + `peer_flush_before_exit` |
 | 编译期形态 | 运行期选择 poller 后端 | 基础版/KV 版由 `TCP_P2P_KVSTORE` 条件编译选择 |
@@ -304,20 +375,24 @@ printf 'SET user:1 alice\nGET user:1\nMOD user:1 bob\nGET user:1\nDEL user:1\nGE
    和 `multi_io` 一样：非阻塞 `send` 只保证「能发多少发多少」，
    剩下的必须自己排队，并在 `interest` 里加上 `EPOLLOUT`；
    队列排空后要立刻**取消**对 `EPOLLOUT` 的关注，否则 LT 模式下会忙轮询。
+   本项目把这一步交给 `peer_buffer_t send_buf`，由
+   `peer_buffer_readable_span()` / `peer_buffer_consume()` 处理短写。
 
 6. **在 `do_read` 里发响应要注意对象失效**
    `peer_send_to()` 最终会走 `peer_queue() → do_write()`；KV 模式下发送队列
-   溢出或 `realloc` 失败会直接 `peer_close()` 释放 `peer_t`。因此必须遵守：
+   溢出或分配失败会直接 `peer_close()` 释放 `peer_t`。因此必须遵守：
 
    > `peer_send_to()` 返回 `-1` 时立即 `return -1`，不得再访问 `conn`、
-   > `conn->recv_buff` 或 `node->conn`。
+   > `conn->recv_buf` 或 `node->conn`。
 
-   否则会在连接已释放后继续 `memmove` 接收缓冲区，产生 use-after-free。
+   否则会在连接已释放后继续消费接收缓冲区，产生 use-after-free。
 
 7. **条件编译要用 target 级宏**
    `TCP_P2P_KVSTORE` 必须通过 CMake 的 `target_compile_definitions` 对整个
    `tcp_p2p_kv` 目标生效，不能只在某个 `.c` 里 `#define`。否则 `main.c` 和
    `peer.c` 看到的 `peer_t / peer_node_t` 布局不同，会出现难以定位的问题。
+   `PEER_BUFFER_*` 同理：由 `user_net_buffer` 以 `PUBLIC` 方式传播，不能只在
+   缓冲区库或只在 `tcp_p2p` 一侧定义。
 
 8. **应用层分帧与超长请求**
    TCP 不保留消息边界，`do_read` 必须自己按 `\n` 切行，并处理：
@@ -332,5 +407,7 @@ printf 'SET user:1 alice\nGET user:1\nMOD user:1 bob\nGET user:1\nDEL user:1\nGE
 - 同一问题的 C++ 完整实现（含 HTTP 层）：[`../multi_io/README.md`](../multi_io/README.md)
 - 手写练习版：[`../Mymulti_io/`](../Mymulti_io/)
 - 可靠 UDP 方向：[`../udp_kcp/`](../udp_kcp/)
+- 用户态缓冲区组件（Original / Ring / Chain、扩缩容、API）：
+  [`../../component/user_net_buffer/README.md`](../../component/user_net_buffer/README.md)
 - KV 协议、存储与网络化说明：[`../../project/kvstore/README.md`](../../project/kvstore/README.md)
 - 上级目录导航：[`../README.md`](../README.md)

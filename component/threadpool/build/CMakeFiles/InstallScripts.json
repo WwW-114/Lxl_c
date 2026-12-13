@@ -1,7 +1,0 @@
-{
-	"InstallScripts" : 
-	[
-		"/mnt/hgfs/daimacheshi/cpp_internet_study/pool_struct/threadpool/build/cmake_install.cmake"
-	],
-	"Parallel" : false
-}
