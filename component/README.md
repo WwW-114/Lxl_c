@@ -4,7 +4,8 @@
 以及与之对照的并发原语。大多数组件与 `netio/` 的网络 IO 主线相对独立；
 `user_net_buffer` 则是从 `tcp_p2p` 抽出、又被 `tcp_p2p` 复用的共享缓冲区。
 这里关注的是**资源复用、缓冲区管理与并发调度**：线程池、内存池、连接池、
-对象池、用户态网络字节缓冲区，以及用 CAS / 原子 / 内存序手写的无锁队列。
+对象池、用户态网络字节缓冲区、基于时间轮 + timerfd 的多线程定时器，
+以及用 CAS / 原子 / 内存序手写的无锁队列。
 
 池化的核心问题可以概括为：
 
@@ -21,6 +22,7 @@
 ```text
 component/
 ├── threadpool/       [C11] 有界阻塞队列 + 固定工作线程池（Linux/pthread）
+├── Timer/            [C++17+C11] 时间轮 + timerfd/epoll 多线程定时器（复用 threadpool，Linux）
 ├── mempool/          [C11] 固定大小块内存池 + 侵入式空闲链表（Windows/Linux）
 ├── mysqlconnection/  [C++17] 同步 / 异步 MySQL 连接池（Linux/libmysqlclient）
 ├── lock_free_queue/  [C++17] 自旋锁 + SPSC / MPMC 无锁队列（CAS / 内存序，跨平台）
@@ -34,6 +36,7 @@ component/
 | 目录 | 语言 | 平台 | 构建 | 说明 |
 |------|------|------|------|------|
 | [`threadpool/`](threadpool/) | C11 | Linux | CMake | 队列与线程池分离的有界阻塞线程池：mutex + 条件变量、背压、优雅/立即关闭、pending 统计 |
+| [`Timer/`](Timer/) | C++17 + C11 | Linux | CMake | 单层时间轮（`rounds` 跨圈）+ timerfd/epoll/eventfd 驱动，1 个事件线程 + 复用 C 线程池工作线程执行回调；学习用途，非生产级 |
 | [`mempool/`](mempool/) | C11 | Windows / Linux | CMake | 固定大小块内存池：侵入式空闲链表、chunk 批量申请、对齐、扩容上限、统计；基础版单线程 |
 | [`mysqlconnection/`](mysqlconnection/) | C++17 | Linux | CMake | 同步 + 异步 MySQL 连接池：RAII 借还、健康检查、空闲回收、有界任务队列、future/回调、统计；当前提供静态库 |
 | [`lock_free_queue/`](lock_free_queue/) | C++17 | Windows / Linux | CMake | 自旋锁 + SPSC 环形队列 + Vyukov 有界 MPMC + Michael–Scott 无界 MPMC：CAS、原子性、内存序学习；header-only，非生产级 |
@@ -42,6 +45,7 @@ component/
 详细设计、API、并发分析和测试方法见各自的 README：
 
 - [`threadpool/README.md`](threadpool/README.md)
+- [`Timer/README.md`](Timer/README.md)
 - [`mempool/README.md`](mempool/README.md)
 - [`mysqlconnection/README.md`](mysqlconnection/README.md)
 - [`lock_free_queue/README.md`](lock_free_queue/README.md)
@@ -61,6 +65,20 @@ cmake --build build -j
 ```
 
 预期：4 个工作线程并发处理 12 个任务，队列容量为 4，最终累计完成 12 个任务并优雅关闭。
+
+### Timer
+
+```bash
+cd Timer
+cmake -S . -B build
+cmake --build build -j
+./build/timer_demo
+```
+
+预期：60 槽 × 100ms 时间轮，4 个工作线程；A 约 0.5s，D 约 1/2/3s（3.2s 取消），
+B 与取消操作约 3.2s，E 约 2/4/6/8s，F 慢任务约 4.5s 开始约 6s 结束（期间 E 不被阻塞），
+C 约 7s 跨圈触发，约 8.5s 调用 `stop()` 停止事件循环；各时间点误差不超过一个 tick（100ms）。
+`Timer/` 复用同级的 `threadpool/` 源码，需保持两者的相对位置。
 
 ### mempool
 
@@ -133,9 +151,9 @@ cmake --build build-ring -j
 
 > `mempool`、`lock_free_queue` 与 `user_net_buffer` 的核心不依赖 POSIX 专用接口，
 > Windows 下也可以用 CMake/Visual Studio 构建；`lock_free_queue` 的 TSan 选项
-> 仅在 GCC/Clang 下可用。`threadpool` 与 `mysqlconnection` 依赖 POSIX pthread，
-> 建议在 Linux 虚拟机或 WSL 中运行；`user_net_buffer` 与 `tcp_p2p` 的联调也在
-> Linux 虚拟机中进行。
+> 仅在 GCC/Clang 下可用。`threadpool`、`Timer` 与 `mysqlconnection` 依赖 Linux/POSIX
+> 接口（`Timer` 还使用 Linux 专有的 timerfd / epoll / eventfd），建议在 Linux 虚拟机
+> 或 WSL 中运行；`user_net_buffer` 与 `tcp_p2p` 的联调也在 Linux 虚拟机中进行。
 
 ---
 
@@ -152,6 +170,26 @@ cmake --build build-ring -j
 - **锁顺序**：队列锁与线程池锁不嵌套，避免死锁。
 - **同步原语选择**：阻塞队列使用 `mutex + 条件变量`；自旋锁只适合极短、
   不可睡眠的临界区，不适合等待任务/等待空位的场景。
+
+### Timer
+
+- **定位**：用时间轮负责“什么时候触发”，timerfd + epoll 负责“驱动时间前进”，
+  复用的 C 线程池负责“在哪里执行回调”；学习用途，非生产级。
+- **单层时间轮**：`slotIndex = (cur + ticks) % N`，`rounds = (ticks - 1) / N`；
+  `tick()` 中 `rounds > 0` 先减 1 保留，否则触发；延迟毫秒到 tick 用
+  `(delay + tickMs - 1) / tickMs` 向上取整。
+- **timerfd 事件线程**：`CLOCK_MONOTONIC` 周期 timerfd 注册到 epoll；`read` 出累计
+  到期次数后逐 tick 推进时间轮；只遍历 `epoll_wait` 返回的 `ready` 个有效事件。
+- **锁外执行回调**：`TimeWheel::tick()` 只返回 `std::function` 副本，事件线程在释放
+  时间轮锁之后再投递任务，回调里可安全调用 `addTimer` / `cancelTimer` / `stop`。
+- **C 线程池适配**：`PoolTask` 包装 `std::function`，工作线程执行 `runPollTask`
+  并 `delete`；`threadpool_add` 失败时投递方自行释放；异常在适配函数内捕获，
+  不让异常穿过 C 栈帧。
+- **停止与析构**：`eventfd` 唤醒 `epoll_wait`；`lifecycleMutex_` 串行化 `start/stop`；
+  析构先停事件循环，再 `threadpool_destroy(pool_, 1)` 排空已入队回调。
+- **易错点**：tick 换算误用 `%` 会让所有定时器挤到同一 tick 集中触发；`epoll_wait`
+  后必须按返回值遍历事件数组；`eventfd` 的读写必须使用对应的 fd；C 线程池队列有界，
+  队列满时 `threadpool_add` 会阻塞投递方。
 
 ### mempool
 
@@ -226,6 +264,8 @@ cmake --build build-ring -j
 ## 环境要求
 
 - **threadpool**：Linux（pthread）、CMake ≥ 3.16、GCC/Clang、C11。
+- **Timer**：Linux（timerfd / epoll / eventfd / pthread）、CMake ≥ 3.10、C++17 + C11、
+  GCC/Clang；直接编译同级 `threadpool/` 的 `threadpool.c` 与 `task_queue.c`，不复制源码。
 - **mempool**：Windows / Linux、CMake ≥ 3.16、支持 C11 的编译器；无外部依赖。
 - **mysqlconnection**：Linux（pthread）、CMake ≥ 3.16、C++17、GCC/Clang，
   `libmysqlclient` 或 `libmariadb` 开发包，以及可访问的 MySQL/MariaDB 服务端。
@@ -233,8 +273,8 @@ cmake --build build-ring -j
   只用标准库 `<atomic>` / `<thread>`，无外部依赖；TSan 需 GCC/Clang。
 - **user_net_buffer**：Windows / Linux、CMake ≥ 3.16、支持 C11 的编译器；
   核心只依赖 C 标准库，无外部依赖；与 `netio/tcp_p2p` 的联调仅 Linux。
-- 当前开发机是 Windows，没有 WSL；threadpool、mysqlconnection 与 lock_free_queue
-  在 Linux 虚拟机中编译和验证；mempool 可在 Windows 或 Linux 下构建，
+- 当前开发机是 Windows，没有 WSL；threadpool、Timer、mysqlconnection 与
+  lock_free_queue 在 Linux 虚拟机中编译和验证；mempool 可在 Windows 或 Linux 下构建，
   lock_free_queue 与 user_net_buffer 的核心也不依赖 POSIX，面向 Windows / Linux
   双平台；user_net_buffer 的 tcp_p2p 集成测试仍在 Linux 虚拟机中进行。
 
@@ -253,6 +293,8 @@ cmake --build build-ring -j
   退避与 `pause` 优化，以及与 `threadpool` 阻塞队列的吞吐 / CPU 占用对比实验。
 - 无锁队列与线程池结合：用 `try_push/try_pop` 替换阻塞任务队列，观察任务延迟分布。
 - 任务优先级、延迟任务、任务取消与 cleanup 回调。
+- 定时器进阶：多级时间轮、与最小堆对照、限制 catch-up 次数、非阻塞任务投递、
+  `TimeWheel` 的 `rounds` 边界与取消测试。
 - 缓冲区单元测试：为 Ring/Chain 增加随机 oracle、CTest 和 ASan/TSan。
 - ChainBuffer 的 `writev`/`sendmsg` 分散发送，减少跨块 gather 拷贝。
 - RingBuffer 改为 2 的幂容量 + mask，并比较 `% cap` 与位运算的差异。
