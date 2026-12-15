@@ -4,8 +4,9 @@
 以及与之对照的并发原语。大多数组件与 `netio/` 的网络 IO 主线相对独立；
 `user_net_buffer` 则是从 `tcp_p2p` 抽出、又被 `tcp_p2p` 复用的共享缓冲区。
 这里关注的是**资源复用、缓冲区管理与并发调度**：线程池、内存池、连接池、
-对象池、用户态网络字节缓冲区、基于时间轮 + timerfd 的多线程定时器，
-以及用 CAS / 原子 / 内存序手写的无锁队列。
+对象池、用户态网络字节缓冲区、基于时间轮 + timerfd 的多线程定时器、
+用 CAS / 原子 / 内存序手写的无锁队列，以及基于有向图等待关系与独立检测
+线程的死锁检测。
 
 池化的核心问题可以概括为：
 
@@ -26,7 +27,8 @@ component/
 ├── mempool/          [C11] 固定大小块内存池 + 侵入式空闲链表（Windows/Linux）
 ├── mysqlconnection/  [C++17] 同步 / 异步 MySQL 连接池（Linux/libmysqlclient）
 ├── lock_free_queue/  [C++17] 自旋锁 + SPSC / MPMC 无锁队列（CAS / 内存序，跨平台）
-└── user_net_buffer/  [C11] 用户态字节缓冲区：Original / Ring / Chain 三后端（CMake）
+├── user_net_buffer/  [C11] 用户态字节缓冲区：Original / Ring / Chain 三后端（CMake）
+└── deadlock_detect/  [C++17] 有向图等待关系 + 独立线程定时死锁检测（跨平台）
 ```
 
 ---
@@ -41,6 +43,7 @@ component/
 | [`mysqlconnection/`](mysqlconnection/) | C++17 | Linux | CMake | 同步 + 异步 MySQL 连接池：RAII 借还、健康检查、空闲回收、有界任务队列、future/回调、统计；当前提供静态库 |
 | [`lock_free_queue/`](lock_free_queue/) | C++17 | Windows / Linux | CMake | 自旋锁 + SPSC 环形队列 + Vyukov 有界 MPMC + Michael–Scott 无界 MPMC：CAS、原子性、内存序学习；header-only，非生产级 |
 | [`user_net_buffer/`](user_net_buffer/) | C11 | Windows / Linux（核心）；tcp_p2p 集成仅 Linux | CMake | 从 `netio/tcp_p2p` 抽离的字节缓冲区静态库：Original / Ring / Chain 三后端、扩缩容、非阻塞 recv/send 的半包与短写支持；已在 tcp_p2p 中联调通过，非生产级 |
+| [`deadlock_detect/`](deadlock_detect/) | C++17 | Linux / Windows（MSVC 分支未实测） | CMake | 基于有向图等待关系的死锁检测：`DirectedGraph` 邻接表 + DFS 三色找环、`DeadlockDetector` 独立线程定时扫描、`TrackedMutex` 事件追踪与可中止等待；复现 4 线程 × 4 锁环形等待并优雅退出，非生产级 |
 
 详细设计、API、并发分析和测试方法见各自的 README：
 
@@ -50,6 +53,7 @@ component/
 - [`mysqlconnection/README.md`](mysqlconnection/README.md)
 - [`lock_free_queue/README.md`](lock_free_queue/README.md)
 - [`user_net_buffer/README.md`](user_net_buffer/README.md)
+- [`deadlock_detect/README.md`](deadlock_detect/README.md)
 
 ---
 
@@ -149,10 +153,27 @@ cmake --build build-ring -j
 `peer_buffer_t recv_buf/send_buf` 使用该库，`/status` 会显示当前后端与扩缩容统计。
 后续修改缓冲区或 `peer.c` 时，仍应分别构建、运行三种后端做回归。
 
-> `mempool`、`lock_free_queue` 与 `user_net_buffer` 的核心不依赖 POSIX 专用接口，
-> Windows 下也可以用 CMake/Visual Studio 构建；`lock_free_queue` 的 TSan 选项
-> 仅在 GCC/Clang 下可用。`threadpool`、`Timer` 与 `mysqlconnection` 依赖 Linux/POSIX
-> 接口（`Timer` 还使用 Linux 专有的 timerfd / epoll / eventfd），建议在 Linux 虚拟机
+### deadlock_detect
+
+```bash
+cd deadlock_detect
+cmake -S . -B build
+cmake --build build -j
+./build/deadlock_detect_demo
+```
+
+预期：4 个线程 × 4 把锁（`t1: mtx1→mtx2`、`t2: mtx2→mtx3`、`t3: mtx3→mtx4`、
+`t4: mtx4→mtx1`），检测线程每 300ms 扫描一次有向图；约 1.2s 时检测线程用
+DFS 发现包含 8 个顶点的死锁环路并打印，主线程收到通知后调用
+`abortAllWaiters()`，四个阻塞线程释放第一把锁并正常退出。`deadlock.c` 是原始
+POSIX 参考代码，不参与 CMake 构建。
+
+> `mempool`、`lock_free_queue`、`user_net_buffer` 与 `deadlock_detect` 的核心
+> 不依赖 POSIX 专用接口，Windows 下也可以用 CMake/Visual Studio 构建；
+> `lock_free_queue` 的 TSan 选项仅在 GCC/Clang 下可用；`deadlock_detect` 只使用
+> C++17 标准库线程设施（当前在 Linux 虚拟机中验证，MSVC 分支已配置 `/utf-8` 但
+> 未实测）。`threadpool`、`Timer` 与 `mysqlconnection` 依赖 Linux/POSIX 接口
+> （`Timer` 还使用 Linux 专有的 timerfd / epoll / eventfd），建议在 Linux 虚拟机
 > 或 WSL 中运行；`user_net_buffer` 与 `tcp_p2p` 的联调也在 Linux 虚拟机中进行。
 
 ---
@@ -259,6 +280,28 @@ cmake --build build-ring -j
   `/disconnect`、KV 冒烟测试已通过；后续修改按组件 README 的回归清单执行，
   ASan/UBSan 作为建议的额外检查项。
 
+### deadlock_detect
+
+- **模块边界**：`DirectedGraph` 只实现通用有向图（顶点、邻接表、增删查边、
+  DFS 三色找环），不含线程 / 锁语义且自身不加锁；`DeadlockDetector` 维护
+  “图 + 顶点元数据”关系表，并运行独立检测线程；`TrackedMutex` 只负责在
+  加锁 / 等待 / 解锁时上报事件。
+- **等待图模型**：顶点分为线程节点和锁节点，边有“线程 `--等待-->` 锁”
+  与“锁 `--持有者-->` 线程”两种；单实例锁场景下，图中有向环等价于死锁。
+- **定时检测与快照**：检测线程每隔 `scanInterval`（默认 300ms）在 `tableMutex_`
+  内拷贝 `Snapshot{graph_, nodes_}`，释放表锁后调用 `findCycles()`，避免 DFS
+  阻塞工作线程更新图。
+- **DFS 三色找环**：白（未访问）/ 灰（当前递归路径）/ 黑（已完成）；遇到灰色
+  邻居说明存在回边，从当前路径截取从该邻居到当前顶点的部分作为环。
+- **可中止等待与优雅退出**：`TrackedMutex` 用 `std::mutex + std::condition_variable`
+  实现，锁顺序固定为“锁内部 `mutex_` → `tableMutex_`”；`abortAllWaiters()`
+  拷贝 waker 后在表锁外唤醒所有等待者，死锁线程从 `lock()` 返回 `false` 并
+  释放已持有的第一把锁。
+- **易错点**：`start()` 必须置位 `running_ = true`；`stop()` 即使 `running_`
+  为 `false` 也要 join `thread_`，否则 `std::thread` 析构触发 `std::terminate`；
+  有向图 `addEdge()` 的去重条件不要写反；中止等待时 notify 需与等待谓词同步，
+  避免丢失唤醒。
+
 ---
 
 ## 环境要求
@@ -273,10 +316,14 @@ cmake --build build-ring -j
   只用标准库 `<atomic>` / `<thread>`，无外部依赖；TSan 需 GCC/Clang。
 - **user_net_buffer**：Windows / Linux、CMake ≥ 3.16、支持 C11 的编译器；
   核心只依赖 C 标准库，无外部依赖；与 `netio/tcp_p2p` 的联调仅 Linux。
-- 当前开发机是 Windows，没有 WSL；threadpool、Timer、mysqlconnection 与
-  lock_free_queue 在 Linux 虚拟机中编译和验证；mempool 可在 Windows 或 Linux 下构建，
-  lock_free_queue 与 user_net_buffer 的核心也不依赖 POSIX，面向 Windows / Linux
-  双平台；user_net_buffer 的 tcp_p2p 集成测试仍在 Linux 虚拟机中进行。
+- **deadlock_detect**：Windows / Linux、CMake ≥ 3.10、支持 C++17 的编译器；
+  只依赖标准库线程设施（`<thread>` / `<mutex>` / `<condition_variable>` /
+  `<atomic>`），无第三方依赖；当前在 Linux 虚拟机中编译和验证。
+- 当前开发机是 Windows，没有 WSL；threadpool、Timer、mysqlconnection、
+  lock_free_queue 与 deadlock_detect 在 Linux 虚拟机中编译和验证；mempool 可在
+  Windows 或 Linux 下构建，lock_free_queue、user_net_buffer 与 deadlock_detect
+  的核心也不依赖 POSIX，面向 Windows / Linux 双平台；user_net_buffer 的 tcp_p2p
+  集成测试仍在 Linux 虚拟机中进行。
 
 ---
 
@@ -299,3 +346,8 @@ cmake --build build-ring -j
 - ChainBuffer 的 `writev`/`sendmsg` 分散发送，减少跨块 gather 拷贝。
 - RingBuffer 改为 2 的幂容量 + mask，并比较 `% cap` 与位运算的差异。
 - 把 `user_net_buffer` 接入 `multi_io` 或 `io_uring` 的连接对象，复用同一套收发缓冲。
+- 死锁检测进阶：为 `DirectedGraph` 增加 Tarjan 强连通分量 / 拓扑排序和单元测试，
+  比较 DFS 回边法与 SCC 判环；支持多实例资源（银行家算法）、读写锁等待关系，
+  以及死锁恢复策略（选择牺牲线程并释放其持有的锁）。
+- 采集方式进阶：用 `LD_PRELOAD` / `dlsym` hook `pthread_mutex_lock/unlock`
+  替代 `TrackedMutex` 包装，在不改业务代码的情况下构建等待图。

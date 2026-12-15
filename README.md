@@ -12,9 +12,10 @@
 应答器和 ICMP Echo Reply（支持 ping），使用 Makefile + pkg-config 构建。
 
 此外，`component/` 是池化结构、用户态缓冲区与并发组件的学习分支，当前包含线程池、
-内存池、同步 / 异步 MySQL 连接池、用 CAS / 原子 / 内存序手写的无锁队列，以及
-从 `tcp_p2p` 抽出的用户态网络字节缓冲区。它们大多与网络主线相对独立，其中
-`user_net_buffer` 由 `tcp_p2p` 通过 CMake 链接复用。
+内存池、同步 / 异步 MySQL 连接池、基于时间轮 + timerfd 的多线程定时器、用
+CAS / 原子 / 内存序手写的无锁队列、从 `tcp_p2p` 抽出的用户态网络字节缓冲区，
+以及基于有向图等待关系与独立检测线程的死锁检测。它们大多与网络主线相对独立，
+其中 `user_net_buffer` 由 `tcp_p2p` 通过 CMake 链接复用。
 
 ---
 
@@ -35,10 +36,12 @@ cpp_internet_study/
 ├── test/                         [C]     TCP 回显服务器 QPS 压测客户端（多线程 / 多连接 / pipeline）
 ├── component/                    组件与缓冲区（非网络主线）
 │   ├── threadpool/               [C11] 队列与线程池分离的有界阻塞线程池（CMake）
+│   ├── Timer/                    [C++17+C11] 时间轮 + timerfd/epoll 多线程定时器（复用 threadpool，Linux）
 │   ├── mempool/                  [C11] 固定大小块内存池：侵入式空闲链表 + chunk 扩容（CMake）
 │   ├── mysqlconnection/          [C++17] 同步 / 异步 MySQL 连接池（Linux/libmysqlclient）
 │   ├── lock_free_queue/          [C++17] 自旋锁 + SPSC / MPMC 无锁队列（CAS / 内存序）
-│   └── user_net_buffer/          [C11] 用户态字节缓冲区：Original / Ring / Chain 三后端
+│   ├── user_net_buffer/          [C11] 用户态字节缓冲区：Original / Ring / Chain 三后端
+│   └── deadlock_detect/          [C++17] 有向图等待关系 + 独立检测线程定时死锁检测（跨平台）
 └── DPDK/                         DPDK 用户态协议栈
     └── Ustack/                   [C]     轮询 vmxnet3，解析 IPv4 + UDP/TCP，Makefile 构建
 ```
@@ -59,10 +62,12 @@ cpp_internet_study/
 | [`coroutine`](coroutine/) | C++17 | Linux | CMake | 用 ucontext 保存协程栈、epoll 唤醒协程，把同步写法跑在非阻塞 socket 上 |
 | [`coroutine/NtyCo-master`](coroutine/NtyCo-master/) | C | Linux | Makefile | 第三方 NtyCo 源码快照：ucontext 协程 + epoll + dlsym hook，附 echo / HTTP / WebSocket / MySQL / Redis / 压测示例，作为自写框架的参考实现 |
 | [`component/threadpool`](component/threadpool/) | C11 | Linux | CMake | 队列与线程池分离的有界阻塞线程池：mutex + 条件变量、背压、优雅/立即关闭、pending 统计 |
+| [`component/Timer`](component/Timer/) | C++17 + C11 | Linux | CMake | 单层时间轮（`rounds` 跨圈）+ timerfd/epoll/eventfd 驱动，1 个事件线程 + 复用 C 线程池工作线程执行回调；学习用途，非生产级 |
 | [`component/mempool`](component/mempool/) | C11 | Windows / Linux | CMake | 固定大小块内存池：侵入式空闲链表、chunk 批量申请、对齐、扩容上限、统计；基础版单线程 |
 | [`component/mysqlconnection`](component/mysqlconnection/) | C++17 | Linux | CMake | 同步 + 异步 MySQL 连接池：RAII 借还、健康检查、空闲回收、有界任务队列、future/回调、统计；当前提供静态库 |
 | [`component/lock_free_queue`](component/lock_free_queue/) | C++17 | Windows / Linux | CMake | 自旋锁 + SPSC / Vyukov 有界 MPMC / Michael–Scott 无界 MPMC：CAS、原子性与内存序学习；header-only，非生产级 |
 | [`component/user_net_buffer`](component/user_net_buffer/) | C11 | Windows / Linux（核心）；tcp_p2p 联调仅 Linux | CMake | 从 `tcp_p2p` 抽出的字节缓冲区静态库：Original / Ring / Chain 三后端、扩缩容、非阻塞 recv/send 的半包与短写支持；已在 tcp_p2p 中联调通过，非生产级 |
+| [`component/deadlock_detect`](component/deadlock_detect/) | C++17 | Linux / Windows（MSVC 未实测） | CMake | 基于有向图等待关系的死锁检测：`DirectedGraph` 邻接表 + DFS 三色找环、`DeadlockDetector` 独立线程定时扫描、`TrackedMutex` 事件追踪与可中止等待；复现 4 线程 × 4 锁环形等待并优雅退出，非生产级 |
 | [`DPDK/Ustack`](DPDK/Ustack/) | C | Linux（VMware 虚拟机） | Makefile | DPDK 24.11.7 接管 vmxnet3，轮询收包，解析 Ethernet/IPv4/UDP/TCP/ICMP，打印 payload 并回显；实现 ARP 应答器和 ICMP Echo Reply（ping）；含大页、vfio、VMnet、ARP 动态解析的完整排错记录 |
 
 > `coroutine/` 目录还保留了 `setjmp/longjmp` 与 `ucontext` 的最小实验，作为理解协程切换的前置材料，详见它自己的 README。
@@ -77,6 +82,9 @@ cpp_internet_study/
 
 - [`component/threadpool`](component/threadpool/)：有界阻塞队列 + 固定工作线程池，
   mutex/条件变量、背压、优雅/立即关闭、pending 统计；Linux/pthread。
+- [`component/Timer`](component/Timer/)：单层时间轮 + timerfd/epoll/eventfd 多线程
+  定时器，1 个事件线程负责推进时间轮，复用 `threadpool` 的工作线程执行回调，
+  支持一次性/周期定时器与跨圈；Linux。
 - [`component/mempool`](component/mempool/)：固定大小块内存池，侵入式空闲链表 +
   chunk 批量申请、对齐、扩容上限和统计；Windows/Linux，无外部依赖。
 - [`component/mysqlconnection`](component/mysqlconnection/)：同步 + 异步 MySQL
@@ -90,13 +98,21 @@ cpp_internet_study/
   后端，学习环形缓冲、链式分块、扩缩容、非阻塞 `recv/send` 的半包和短写处理；
   三种后端一次构建选一种，通过 `/status` 观察容量和扩缩容统计。三种后端均已
   在 `tcp_p2p` 中完成构建与基础收发验证。
+- [`component/deadlock_detect`](component/deadlock_detect/)：把线程与锁之间的
+  “等待 / 持有”关系维护为有向图（`DirectedGraph` 邻接表），由独立检测线程每
+  300ms 拷贝快照并用 DFS 三色标记找环；`TrackedMutex` 在加锁/解锁时更新图，
+  并支持中止等待；演示复现 `deadlock.c` 的 4 线程 × 4 锁环形等待并在检测后
+  优雅退出；Windows/Linux，仅依赖 C++17 标准库线程设施。
 
 详细设计见 [`component/README.md`](component/README.md)；MySQL 连接池的 API、构建和
 手工验证见 [`component/mysqlconnection/README.md`](component/mysqlconnection/README.md)；
+定时器的设计、事件循环与演示见 [`component/Timer/README.md`](component/Timer/README.md)；
 无锁队列的学习路线、内存序推导与验证方法见
 [`component/lock_free_queue/README.md`](component/lock_free_queue/README.md)；
 用户态缓冲区的 API、三后端对比和 `tcp_p2p` 联调见
-[`component/user_net_buffer/README.md`](component/user_net_buffer/README.md)。
+[`component/user_net_buffer/README.md`](component/user_net_buffer/README.md)；
+死锁检测的有向图设计、检测线程、调试记录与已知限制见
+[`component/deadlock_detect/README.md`](component/deadlock_detect/README.md)。
 
 ---
 
@@ -263,13 +279,14 @@ cmake -S . -B build
 cmake --build build -j
 ```
 
-`component/` 下的 `threadpool`、`mempool`、`mysqlconnection`、`lock_free_queue`、
-`user_net_buffer` 也在各自子目录用同样的 CMake 命令构建；其中 `threadpool` 和
-`mysqlconnection` 需要 Linux + pthread，`mysqlconnection` 还需要
+`component/` 下的 `threadpool`、`Timer`、`mempool`、`mysqlconnection`、
+`lock_free_queue`、`user_net_buffer` 与 `deadlock_detect` 也在各自子目录用同样的
+CMake 命令构建；其中 `threadpool`、`Timer` 和 `mysqlconnection` 需要 Linux
+（pthread；`Timer` 还使用 timerfd / epoll / eventfd），`mysqlconnection` 还需要
 libmysqlclient / libmariadb 开发包和可访问的 MySQL 服务端，`mempool`、
-`lock_free_queue` 与 `user_net_buffer` 的核心在 Windows/Linux 均可构建。
-`mysqlconnection` 当前构建产物是静态库 `libmysqlpool.a`，没有独立的 demo
-可执行文件；`lock_free_queue` 是纯头文件库，测试用 `ctest` 运行：
+`lock_free_queue`、`user_net_buffer` 与 `deadlock_detect` 的核心在 Windows/Linux
+均可构建。`mysqlconnection` 当前构建产物是静态库 `libmysqlpool.a`，没有独立的
+demo 可执行文件；`lock_free_queue` 是纯头文件库，测试用 `ctest` 运行：
 
 ```bash
 cd component/lock_free_queue
@@ -298,6 +315,16 @@ cd netio/tcp_p2p
 cmake -S . -B build-ring -DUNB_BUFFER_BACKEND=ring
 cmake --build build-ring -j
 ./build-ring/tcp_p2p -l 9001
+```
+
+`deadlock_detect` 是独立可执行 demo，复现 4 线程 × 4 锁的环形等待死锁，
+约 1.2s 由独立检测线程发现并中止等待后退出：
+
+```bash
+cd component/deadlock_detect
+cmake -S . -B build
+cmake --build build -j
+./build/deadlock_detect_demo
 ```
 
 `project/kvstore` 的核心不依赖网络，但存储层含 C++17 编译单元，不单独建顶层
@@ -405,10 +432,12 @@ gcc -O2 -Wall -Wextra -pthread \
 | `coroutine` | ✅ | ❌（`ucontext` + `epoll`，需走 WSL / Linux 机器） |
 | `coroutine/NtyCo-master` | ✅ | ❌（`ucontext` + `epoll` + `dlsym`，仅 Linux） |
 | `component/threadpool` | ✅ | ❌（POSIX pthread） |
+| `component/Timer` | ✅（Linux 虚拟机已验证） | ❌（timerfd / epoll / eventfd / pthread） |
 | `component/mempool` | ✅ | ✅（C11，无 pthread） |
 | `component/mysqlconnection` | ✅（需 libmysqlclient / libmariadb + MySQL 服务端） | ❌（未验证） |
 | `component/lock_free_queue` | ✅（GCC/Clang，可开 TSan） | ✅（标准库实现；MSVC 未实测，TSan 不可用） |
 | `component/user_net_buffer` | ✅（三种后端 × 基础/KV 构建已验证） | ✅（C11 核心库；`tcp_p2p` 联调仅 Linux） |
+| `component/deadlock_detect` | ✅（演示已通过） | ✅（C++17 标准库线程；MSVC 未实测） |
 | `DPDK/Ustack` | ✅（仅 VMware Ubuntu 虚拟机） | ❌（需要 vfio、大页和 Linux DPDK 环境） |
 
 ### 常见命令
@@ -455,15 +484,16 @@ ip neigh show 10.10.10.100
 |----|------|
 | 系统 | Linux（`multi_io` 额外支持 Windows + MSVC；`coroutine` 依赖 glibc 的 `ucontext` 与 `epoll`；`netio/io_uring` 需要内核 ≥ 5.6） |
 | 编译器 | GCC / Clang，C++17 与 C11 |
-| 构建 | CMake ≥ 3.13（`tcp_p2p`、`component/mysqlconnection`、`component/lock_free_queue` 与 `component/user_net_buffer` 要求 ≥ 3.16）；`NtyCo-master` 与 `DPDK/Ustack` 使用 Make；`netio/io_uring` 使用 gcc + 仓库内 liburing；`test/` 使用 gcc + pthread |
-| 依赖 | 主线项目无第三方库。`udp_kcp` 自带的 `ikcp.c/h` 是 vendored 源码，不通过包管理器获取；`netio/io_uring` 的 `liburing-master`（v2.15）是随仓库提供的源码；`NtyCo-master` 的 WebSocket / MySQL / Redis 示例额外依赖 OpenSSL、libmysqlclient、hiredis；`test/` 只依赖 glibc 的 pthread/poll；`component/mysqlconnection` 额外依赖 libmysqlclient 或 libmariadb 开发包，以及可访问的 MySQL/MariaDB 服务端；`component/lock_free_queue` 只依赖标准库 `<atomic>` / `<thread>`；`component/user_net_buffer` 只依赖 C 标准库，无第三方库 |
+| 构建 | CMake ≥ 3.13（`tcp_p2p`、`component/mysqlconnection`、`component/lock_free_queue` 与 `component/user_net_buffer` 要求 ≥ 3.16；`component/Timer` 与 `component/deadlock_detect` 要求 ≥ 3.10）；`NtyCo-master` 与 `DPDK/Ustack` 使用 Make；`netio/io_uring` 使用 gcc + 仓库内 liburing；`test/` 使用 gcc + pthread |
+| 依赖 | 主线项目无第三方库。`udp_kcp` 自带的 `ikcp.c/h` 是 vendored 源码，不通过包管理器获取；`netio/io_uring` 的 `liburing-master`（v2.15）是随仓库提供的源码；`NtyCo-master` 的 WebSocket / MySQL / Redis 示例额外依赖 OpenSSL、libmysqlclient、hiredis；`test/` 只依赖 glibc 的 pthread/poll；`component/mysqlconnection` 额外依赖 libmysqlclient 或 libmariadb 开发包，以及可访问的 MySQL/MariaDB 服务端；`component/lock_free_queue` 只依赖标准库 `<atomic>` / `<thread>`；`component/user_net_buffer` 只依赖 C 标准库，无第三方库；`component/deadlock_detect` 只依赖 C++17 标准库线程设施（`<thread>` / `<mutex>` / `<condition_variable>` / `<atomic>`），无第三方库 |
 | io_uring | Linux 内核 ≥ 5.6；构建前在 `netio/io_uring/liburing-master` 执行 `./configure && make -C src` |
 | DPDK | DPDK 24.11.7（`pkg-config libdpdk`），VMware 虚拟机，`vmxnet3` 网卡，vfio-pci + no-IOMMU + 大页 |
 
 > **测试环境说明**：当前开发机是 **Windows**，没有安装 WSL，也没有本地 Linux 工具链。
 > 源码在本机编写；`coroutine`、`tcp_p2p`、`udp_kcp`、`netio/io_uring`、`test` 等依赖
-> Linux 系统调用的项目，以及 `component/threadpool`、`component/mysqlconnection`、
-> `component/lock_free_queue` 与 `component/user_net_buffer` 的 tcp_p2p 联调，
+> Linux 系统调用的项目，以及 `component/threadpool`、`component/Timer`、
+> `component/mysqlconnection`、`component/lock_free_queue`、
+> `component/user_net_buffer` 的 tcp_p2p 联调与 `component/deadlock_detect`，
 > 统一在 **虚拟机中的 Linux** 上编译、运行和测试；
 > `mysqlconnection` 还需要在虚拟机中启动 MySQL/MariaDB 并准备测试库。
 > `netio/io_uring` 还要求虚拟机内核 ≥ 5.6 且未通过 seccomp 禁用 io_uring。

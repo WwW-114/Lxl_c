@@ -1,3 +1,6 @@
+#define _GNU_SOURCE
+#include <dlfcn.h>
+
 #include <stdio.h>
 #include <pthread.h>
 #include <unistd.h>
@@ -7,7 +10,39 @@ pthread_mutex_t mtx2 = PTHREAD_MUTEX_INITIALIZER;
 pthread_mutex_t mtx3 = PTHREAD_MUTEX_INITIALIZER;
 pthread_mutex_t mtx4 = PTHREAD_MUTEX_INITIALIZER;
 
-void* t1_cb() {
+#if 0
+typedef int (*pthread_mutex_lock_t)(pthread_mutex_t *mtx);
+pthread_mutex_lock_t pthread_mutex_lock_f = NULL;
+
+typedef int (*pthread_mutex_unlock_t)(pthread_mutex_t *mtx);
+pthread_mutex_unlock_t pthread_mutex_unlock_f = NULL;
+
+int pthread_mutex_lock(pthread_mutex_t *mtx) {
+   printf("before pthread_mutex_lock\n");
+   pthread_mutex_lock_f(mtx);
+   printf("after pthread_mutex_lock\n");
+}
+
+int pthread_mutex_unlock(pthread_mutex_t *mtx) {
+   printf("before pthread_mutex_unlock\n");
+   pthread_mutex_unlock_f(mtx);
+   printf("after pthread_mutex_unlock\n");
+}
+
+void init_hook() {
+  if (!pthread_mutex_lock_f) {
+    pthread_mutex_lock_f = dlsym(RTLD_NEXT, "pthread_mutex_lock"); 
+  }
+
+  if(!pthread_mutex_unlock_f) {
+    pthread_mutex_unlock_f = dlsym(RTLD_NEXT, "pthread_mutex_unlock");
+  }
+}
+
+#endif
+
+#if 1 //debug
+void* t1_cb(void *arg) {
   pthread_mutex_lock(&mtx1);
   sleep(1);
   pthread_mutex_lock(&mtx2);
@@ -18,7 +53,7 @@ void* t1_cb() {
   pthread_mutex_unlock(&mtx1);
 }
 
-void* t2_cb() {
+void* t2_cb(void *arg) {
   pthread_mutex_lock(&mtx2);
   sleep(1);
   pthread_mutex_lock(&mtx3);
@@ -29,7 +64,7 @@ void* t2_cb() {
   pthread_mutex_unlock(&mtx2);
 }
 
-void* t3_cb() {
+void* t3_cb(void *arg) {
   pthread_mutex_lock(&mtx3);
   sleep(1);
   pthread_mutex_lock(&mtx4);
@@ -40,7 +75,7 @@ void* t3_cb() {
   pthread_mutex_unlock(&mtx3);
 }
 
-void* t4_cb() {
+void* t4_cb(void *arg) {
   pthread_mutex_lock(&mtx4);
   sleep(1);
   pthread_mutex_lock(&mtx1);
@@ -52,6 +87,8 @@ void* t4_cb() {
 }
 
 int main() {
+  //init_hook();
+  
   pthread_t t1, t2, t3, t4;
 
   pthread_create(&t1, NULL, t1_cb, NULL);
@@ -68,3 +105,5 @@ int main() {
 
   return 0;
 }
+
+#endif
