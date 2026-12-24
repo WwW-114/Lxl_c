@@ -7,6 +7,9 @@
 对象池、用户态网络字节缓冲区、基于时间轮 + timerfd 的多线程定时器、
 用 CAS / 原子 / 内存序手写的无锁队列，基于有向图等待关系与独立检测
 线程的死锁检测，以及基于条件编译宏改写与哈希记录表的内存泄漏检测。
+此外还有一处第三方库学习：`spdlog/` 保留 spdlog v1.17.0 上游源码，并由 `demo/`
+提供 logger 创建、sink、格式化、异步日志与刷新策略五个学习样例（非手写组件，
+重点在阅读成熟日志库的优势与原理）。
 
 池化的核心问题可以概括为：
 
@@ -29,7 +32,8 @@ component/
 ├── lock_free_queue/  [C++17] 自旋锁 + SPSC / MPMC 无锁队列（CAS / 内存序，跨平台）
 ├── user_net_buffer/  [C11] 用户态字节缓冲区：Original / Ring / Chain 三后端（CMake）
 ├── deadlock_detect/  [C++17] 有向图等待关系 + 独立线程定时死锁检测（跨平台）
-└── memleak_detect/   [C11/C++17] 条件编译 + 宏改写的 C/C++ 内存泄漏检测（跨平台）
+├── memleak_detect/   [C11/C++17] 条件编译 + 宏改写的 C/C++ 内存泄漏检测（跨平台）
+└── spdlog/           [C++17] spdlog v1.17.0 源码快照 + 五个学习样例（Linux，依赖已安装 spdlog）
 ```
 
 ---
@@ -46,6 +50,7 @@ component/
 | [`user_net_buffer/`](user_net_buffer/) | C11 | Windows / Linux（核心）；tcp_p2p 集成仅 Linux | CMake | 从 `netio/tcp_p2p` 抽离的字节缓冲区静态库：Original / Ring / Chain 三后端、扩缩容、非阻塞 recv/send 的半包与短写支持；已在 tcp_p2p 中联调通过，非生产级 |
 | [`deadlock_detect/`](deadlock_detect/) | C++17 | Linux / Windows（MSVC 分支未实测） | CMake | 基于有向图等待关系的死锁检测：`DirectedGraph` 邻接表 + DFS 三色找环、`DeadlockDetector` 独立线程定时扫描、`TrackedMutex` 事件追踪与可中止等待；复现 4 线程 × 4 锁环形等待并优雅退出，非生产级 |
 | [`memleak_detect/`](memleak_detect/) | C11 / C++17 | Linux（已验证）/ Windows（MSVC 未实测） | CMake | 条件编译开关控制的学习型内存泄漏检测：宏改写 `new` / `malloc` 等记录 `__FILE__` / `__LINE__`，固定哈希记录表 + 自旋锁，退出自动输出泄漏报告；跨 C / C++ 多文件定位到具体文件与行号，非生产级 |
+| [`spdlog/`](spdlog/) | C++17 | Linux（样例已验证；spdlog 本身跨平台） | CMake（`find_package(spdlog CONFIG REQUIRED)`） | 第三方日志库学习：`spdlog/` 为 v1.17.0 上游源码快照，`demo/` 含 logger 创建、内置/自定义 sink、pattern/自定义标识、异步日志与溢出策略、刷新策略 5 个样例；非生产级 |
 
 详细设计、API、并发分析和测试方法见各自的 README：
 
@@ -57,6 +62,7 @@ component/
 - [`user_net_buffer/README.md`](user_net_buffer/README.md)
 - [`deadlock_detect/README.md`](deadlock_detect/README.md)
 - [`memleak_detect/README.md`](memleak_detect/README.md)
+- [`spdlog/README.md`](spdlog/README.md)
 
 ---
 
@@ -193,6 +199,34 @@ cmake --build build -j
 决定。`module_c.c` 中 `calloc` / `realloc` 的块已正常释放，不会出现在报告中。
 `module_c.c` 必须自行包含 `<stdlib.h>`，且 `MemLeakDetect.h` 要放在所有标准库头文件之后。
 
+### spdlog
+
+`spdlog/` 是 v1.17.0 上游源码快照，学习样例在 `spdlog/demo/`。前置条件：虚拟机中
+已编译安装 spdlog（默认前缀 `/usr/local`；自定义前缀配置时加
+`-DCMAKE_PREFIX_PATH=/your/prefix`），样例用 `find_package(spdlog CONFIG REQUIRED)`
+链接 `spdlog::spdlog`：
+
+```bash
+cd spdlog/demo
+cmake -S . -B build
+cmake --build build -j
+
+cd build
+./ex01_logger      # 工厂创建 / registry / 自定义创建 logger
+./ex02_sink        # 内置 sink 组合 + 自定义 MemorySink
+./ex03_formatter   # set_pattern、对齐截断、源码位置、自定义标识 %* / %?
+./ex04_async       # 异步 logger、block 背压、overrun_oldest / discard_new
+./ex05_flush       # 手动 flush、flush_on、文件缓冲、flush_every、异步 flush
+```
+
+预期：5 个可执行文件均正常退出，日志文件生成在 `build/logs/`；`ex01` 演示重复
+同名抛 `spdlog_ex`、`drop` 后可重建；`ex02` 的 `MemorySink` 只保留最近 3 行并按
+级别计数；`ex04` 中 100 条消息在队列 8 + 每条 2ms 的限制下呈现背压，`SlowSink`
+在后台线程执行，`shutdown()` 后队列内剩余消息全部处理完；`ex05` 中缓冲文件
+flush 前为 0 字节、flush 后大于 0，`flush_every(200ms)` 约触发 3 次，异步 flush
+在 `shutdown()` 后计数为 2。各样例详细输出与原理见
+[`spdlog/README.md`](spdlog/README.md)。
+
 > `mempool`、`lock_free_queue`、`user_net_buffer`、`deadlock_detect` 与
 > `memleak_detect` 的核心不依赖 POSIX 专用接口，Windows 下也可以用
 > CMake/Visual Studio 构建；`lock_free_queue` 的 TSan 选项仅在 GCC/Clang 下可用；
@@ -201,6 +235,8 @@ cmake --build build -j
 > `/utf-8` 但未实测。`threadpool`、`Timer` 与 `mysqlconnection` 依赖 Linux/POSIX 接口
 > （`Timer` 还使用 Linux 专有的 timerfd / epoll / eventfd），建议在 Linux 虚拟机
 > 或 WSL 中运行；`user_net_buffer` 与 `tcp_p2p` 的联调也在 Linux 虚拟机中进行。
+> `spdlog/demo` 只依赖已安装的 spdlog 与标准库，本身没有 POSIX 专有调用，当前在
+> Linux 虚拟机中构建验证。
 
 ---
 
@@ -349,6 +385,41 @@ cmake --build build -j
   而不是旧的 `ptr`；OFF 模式下 C 文件仍需自行包含 `<stdlib.h>` 声明 `malloc/free`；
   报告会清空当前记录，退出自动报告受静态对象析构顺序影响。
 
+### spdlog
+
+- **定位**：第三方日志库学习，不是手写组件。`spdlog/` 是 v1.17.0 上游源码快照
+  （不按本仓库风格改写），`demo/` 是 5 个学习样例，重点理解 spdlog 的优势与原理。
+- **分层与职责**：`logger` 做级别判断、构造 `log_msg` 并分发给 sink；`sink`
+  （`base_sink<Mutex>`）负责加锁与格式化并写入目的地；`pattern_formatter` 把
+  pattern 编译成 `flag_formatter` 链；`registry` 单例管理命名 logger、默认 logger、
+  全局 formatter/level/flush 级别与共享线程池；`factory` 完成“创建 sink → 包装
+  logger → `initialize_logger` 套全局配置并自动注册”。
+- **线程安全与锁策略**：`_mt` sink 用 `std::mutex`，`_st` sink 用 `null_mutex`
+  不加锁；logger 的 level / flush level 是原子变量；每个 sink 持有独立的 formatter
+  clone，因此可以各自 `set_pattern`、`set_level`；`logger->set_pattern` 会覆盖该
+  logger 所有 sink 的 pattern。
+- **格式化**：pattern 在设置时编译；`%+` 走按秒缓存时间的 `full_formatter`，
+  连续时间标识可合并缓存；`%^...%$` 只记录颜色范围偏移，由彩色 sink 决定是否着色；
+  `%@/%s/%g/%#/%!` 依赖 `source_loc`（由 `SPDLOG_LOGGER_*` 宏或显式
+  `logger->log(source_loc{...}, ...)` 提供）；自定义标识继承 `custom_flag_formatter`，
+  需实现 `format` 与 `clone`，带状态标识在多个 sink 间各自独立。
+- **异步原理**：`init_thread_pool(q_size, threads)` 建全局线程池；`async_logger`
+  存 `weak_ptr` 到池，`sink_it_` 把 `log_msg` 深拷贝为 `log_msg_buffer` 连同
+  `shared_ptr<async_logger>` 投递到 `mpmc_blocking_queue`（mutex + 条件变量 +
+  `circular_q` 环形队列）；后台线程处理 log / flush / terminate。溢出策略：
+  `block`（阻塞生产者，默认）、`overrun_oldest`（覆盖最旧，`overrun_counter`）、
+  `discard_new`（丢弃新消息，`discard_counter`）；线程池析构投递 `terminate` 并
+  join，FIFO 保证此前排队的消息先处理完。
+- **刷新原理**：logger 默认 `flush_level_ = off`；`flush_on(level)` 在消息级别达到
+  阈值时触发 `flush_()`；`flush_all()` 与 `flush_every()` 只遍历**已注册** logger，
+  `flush_every` 由 `periodic_worker` 线程周期调用；异步下 `flush()` 只是入队，
+  返回不代表已刷盘；文件 sink 的 `buffer_size` 用 `setvbuf` 设置用户态全缓冲，
+  `fflush` 只到内核页缓存，不等价于 `fsync`。
+- **易错点**：异步日志退出前必须 `shutdown()`（Windows 尤其重要）；MDC（`%&`）基于
+  TLS，异步模式不支持；`_st` sink 多线程共享会数据竞争；`%s`/`%#`/`%!` 普通调用
+  为空；未注册 logger 不受 `flush_all` / 全局 `apply_all` 管理；写日志时 sink 抛出
+  的异常由 error handler 兜底，构造失败才抛 `spdlog_ex`。
+
 ---
 
 ## 环境要求
@@ -368,11 +439,16 @@ cmake --build build -j
   `<atomic>`），无第三方依赖；当前在 Linux 虚拟机中编译和验证。
 - **memleak_detect**：Windows / Linux、CMake ≥ 3.16、支持 C11 与 C++17 的编译器；
   只依赖 C/C++ 标准库，无第三方依赖；当前在 Linux 虚拟机中编译和验证。
+- **spdlog**：Linux（样例在 Linux 虚拟机中验证；spdlog 本身跨平台）、CMake ≥ 3.16、
+  C++17；需要预先编译安装 spdlog 1.17.0（`find_package(spdlog CONFIG REQUIRED)`，
+  默认前缀 `/usr/local`，自定义前缀通过 `-DCMAKE_PREFIX_PATH` 指定），依赖 fmt
+  （默认使用 spdlog 打包的 fmt 源码，也支持外部 fmt / `std::format`）。
 - 当前开发机是 Windows，没有 WSL；threadpool、Timer、mysqlconnection、
-  lock_free_queue、deadlock_detect 与 memleak_detect 在 Linux 虚拟机中编译和验证；
-  mempool 可在 Windows 或 Linux 下构建，lock_free_queue、user_net_buffer、
-  deadlock_detect 与 memleak_detect 的核心也不依赖 POSIX，面向 Windows / Linux
-  双平台；user_net_buffer 的 tcp_p2p 集成测试仍在 Linux 虚拟机中进行。
+  lock_free_queue、deadlock_detect、memleak_detect 与 spdlog 样例在 Linux 虚拟机中
+  编译和验证；mempool 可在 Windows 或 Linux 下构建，lock_free_queue、
+  user_net_buffer、deadlock_detect 与 memleak_detect 的核心也不依赖 POSIX，
+  面向 Windows / Linux 双平台；user_net_buffer 的 tcp_p2p 集成测试仍在 Linux
+  虚拟机中进行。
 
 ---
 
@@ -402,3 +478,6 @@ cmake --build build -j
   替代 `TrackedMutex` 包装，在不改业务代码的情况下构建等待图。
 - 内存泄漏检测进阶：支持调用栈回溯、记录表动态扩容、按文件/行号聚合统计、
   导出机器可读报告，并补充多线程并发分配/释放测试与 MSVC 实测。
+- spdlog 学习进阶：对照 `spdlog/bench/` 做同步/异步吞吐与延迟对比；尝试自定义
+  `formatter`、自定义工厂统一注入配置、基于 `callback_sink` 做采样/聚合；
+  补充 backtrace、MDC、限流宏与多线程池配置练习。

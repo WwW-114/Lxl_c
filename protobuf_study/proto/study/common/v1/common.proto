@@ -1,0 +1,12 @@
+syntax = "proto3";
+
+package study.common.v1;
+
+// 公共类型单独一个包，供其它 .proto import。
+// 目录结构与 package 保持一致（study/common/v1 <-> study.common.v1），
+// 这样生成出来的头文件路径不会和别的包撞名。
+message UserSummary {
+  uint64 uid = 1;
+  string nickname = 2;
+  string avatar_url = 3;
+}

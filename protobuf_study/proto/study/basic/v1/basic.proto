@@ -1,0 +1,33 @@
+// 最基础的消息：标量字段 + 一个用来观察编码的“实验田”。
+// syntax 必须是文件里第一条非注释语句；不写则默认按 proto2 解析。
+syntax = "proto3";
+
+// package 既决定 proto 内的全限定名，也决定生成的 C++ 命名空间：
+// study.basic.v1 -> study::basic::v1
+package study.basic.v1;
+
+message LoginRequest {
+  string username = 1;    // = 1 是“字段编号”，不是默认值！上线后不能改
+  string password = 2;
+  int32 client_version = 3;
+  bool remember_me = 4;
+}
+
+message LoginResponse {
+  bool ok = 1;
+  int32 code = 2;      // 0 = 成功，其它值由业务定义
+  string message = 3;
+  string token = 4;
+}
+
+// 专门用来观察 wire format 的消息：
+// 每个字段选一种不同的类型，方便逐字节对照手算结果。
+message EncodingLab {
+  int32   a = 1;            // varint：正整数按 7 位一组编码
+  sint32  b = 2;            // 负数友好：ZigZag 编码，-1 只占 1 字节
+  fixed32 c = 3;            // 固定 4 字节，小端
+  string  d = 4;            // 长度前缀 + UTF-8 字节
+  repeated int32 nums = 5;  // proto3 默认 packed：只写一个 tag + 长度 + 所有值
+  int64   big = 6;          // 多字节 varint
+}
+

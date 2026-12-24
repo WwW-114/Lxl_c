@@ -1,0 +1,57 @@
+syntax = "proto3";
+
+package study.chat.v1;
+
+// import 路径是相对于 protoc 的 -I 根目录（这里是 proto/），不是相对当前文件。
+import "study/common/v1/common.proto";
+import "google/protobuf/timestamp.proto";   // 官方 well-known type，随 libprotobuf-dev 安装
+
+// 枚举：proto3 要求第一个值必须为 0，作为默认值。
+// 枚举值名属于“所在作用域”（这里是 package），不同枚举不能重名，
+// 所以约定统一加枚举名前缀 MESSAGE_TYPE_。
+enum MessageType {
+  MESSAGE_TYPE_UNSPECIFIED = 0;
+  MESSAGE_TYPE_TEXT = 1;
+  MESSAGE_TYPE_IMAGE = 2;
+  MESSAGE_TYPE_SYSTEM = 3;
+}
+
+message TextContent {
+  string text = 1;
+}
+
+message ImageContent {
+  string url = 1;
+  uint32 width = 2;
+  uint32 height = 3; 
+}
+
+// 一条聊天消息，覆盖：嵌套消息、枚举、oneof、repeated、map、bytes、Timestamp、reserved。
+message ChatMessage {
+  // 嵌套消息：只在本消息内部使用；C++ 类型名是 ChatMessage::ClientInfo
+  message ClientInfo {
+    string platform = 1;  // "linux" / "windows"
+    string app_version = 2;
+  }
+
+  // 字段编号 1~15 的 tag 只占 1 字节，优先给高频字段。
+  uint64 msg_id = 1;
+  // 跨 package 引用要写全限定名（从最外层 package 开始）
+  study.common.v1.UserSummary sender = 2;
+  MessageType type = 3;
+  google.protobuf.Timestamp sent_at = 4;
+  ClientInfo client = 7;    // 5、6 已 reserved，所以新字段用 7
+
+  // oneof：text 和 image 同一时刻最多一个生效，后设置的会清掉先设置的。
+  oneof content {
+    TextContent text = 10;
+    ImageContent image = 11;
+  }
+
+  repeated string mentions = 12;      // @ 列表
+  map<string, string> headers = 13;   // 扩展头，如 trace-id  
+  bytes extra = 14;                   // 任意二进制附加数据
+
+  reserved 5, 6;
+  reserved "legacy_payload";
+}

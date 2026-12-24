@@ -14,9 +14,15 @@
 此外，`component/` 是池化结构、用户态缓冲区与并发组件的学习分支，当前包含线程池、
 内存池、同步 / 异步 MySQL 连接池、基于时间轮 + timerfd 的多线程定时器、用
 CAS / 原子 / 内存序手写的无锁队列、从 `tcp_p2p` 抽出的用户态网络字节缓冲区、
-基于有向图等待关系与独立检测线程的死锁检测，以及基于条件编译宏改写与哈希记录表的
-C/C++ 内存泄漏检测。它们大多与网络主线相对独立，
-其中 `user_net_buffer` 由 `tcp_p2p` 通过 CMake 链接复用。
+基于有向图等待关系与独立检测线程的死锁检测、基于条件编译宏改写与哈希记录表的
+C/C++ 内存泄漏检测，以及第三方日志库 spdlog 的源码阅读与学习样例。它们大多与
+网络主线相对独立，其中 `user_net_buffer` 由 `tcp_p2p` 通过 CMake 链接复用。
+
+此外，`protobuf_study/` 是 **Protocol Buffers（protobuf）** 学习分支：在 Linux 虚拟机中
+用 C++17 + CMake 学习 proto3 的 `.proto` 编写、`protoc` 编译与 CMake 集成、序列化 /
+反序列化 API、wire format 编码、`package` 与 C++ 命名空间以及字段兼容性等工程实践，
+包含 3 个示例和 1 个 `ctest` 测试。它依赖虚拟机中已安装的 protobuf（`protoc` +
+`libprotobuf`），与网络主线相对独立。
 
 ---
 
@@ -35,6 +41,7 @@ cpp_internet_study/
 ├── coroutine/                    [C++17 / C] 基于 ucontext + epoll 的协程网络 I/O 框架
 │   └── NtyCo-master/             [C]     第三方 NtyCo 源码快照（参考实现，Makefile 构建）
 ├── test/                         [C]     TCP 回显服务器 QPS 压测客户端（多线程 / 多连接 / pipeline）
+├── protobuf_study/               [C++17] protobuf 学习：proto3 编写 / protoc + CMake / 序列化与 wire format（CMake）
 ├── component/                    组件与缓冲区（非网络主线）
 │   ├── threadpool/               [C11] 队列与线程池分离的有界阻塞线程池（CMake）
 │   ├── Timer/                    [C++17+C11] 时间轮 + timerfd/epoll 多线程定时器（复用 threadpool，Linux）
@@ -43,7 +50,8 @@ cpp_internet_study/
 │   ├── lock_free_queue/          [C++17] 自旋锁 + SPSC / MPMC 无锁队列（CAS / 内存序）
 │   ├── user_net_buffer/          [C11] 用户态字节缓冲区：Original / Ring / Chain 三后端
 │   ├── deadlock_detect/          [C++17] 有向图等待关系 + 独立检测线程定时死锁检测（跨平台）
-│   └── memleak_detect/           [C11/C++17] 条件编译 + 宏改写的 C/C++ 内存泄漏检测（跨平台）
+│   ├── memleak_detect/           [C11/C++17] 条件编译 + 宏改写的 C/C++ 内存泄漏检测（跨平台）
+│   └── spdlog/                   [C++17] spdlog v1.17.0 源码快照 + logger/sink/格式化/异步/刷新学习样例
 └── DPDK/                         DPDK 用户态协议栈
     └── Ustack/                   [C]     轮询 vmxnet3，解析 IPv4 + UDP/TCP，Makefile 构建
 ```
@@ -71,6 +79,8 @@ cpp_internet_study/
 | [`component/user_net_buffer`](component/user_net_buffer/) | C11 | Windows / Linux（核心）；tcp_p2p 联调仅 Linux | CMake | 从 `tcp_p2p` 抽出的字节缓冲区静态库：Original / Ring / Chain 三后端、扩缩容、非阻塞 recv/send 的半包与短写支持；已在 tcp_p2p 中联调通过，非生产级 |
 | [`component/deadlock_detect`](component/deadlock_detect/) | C++17 | Linux / Windows（MSVC 未实测） | CMake | 基于有向图等待关系的死锁检测：`DirectedGraph` 邻接表 + DFS 三色找环、`DeadlockDetector` 独立线程定时扫描、`TrackedMutex` 事件追踪与可中止等待；复现 4 线程 × 4 锁环形等待并优雅退出，非生产级 |
 | [`component/memleak_detect`](component/memleak_detect/) | C11 / C++17 | Linux（已验证）/ Windows（MSVC 未实测） | CMake | 条件编译开关控制的学习型内存泄漏检测：宏改写 `new` / `malloc` 等记录 `__FILE__` / `__LINE__`，固定哈希记录表 + 自旋锁，退出自动输出泄漏报告；跨 C / C++ 多文件定位到具体文件与行号，非生产级 |
+| [`component/spdlog`](component/spdlog/) | C++17 | Linux（样例已验证；spdlog 本身跨平台） | CMake | 第三方日志库 spdlog v1.17.0 学习：上游源码快照 + 5 个样例（logger 创建与工厂、内置/自定义 sink、pattern/自定义标识、异步日志与溢出策略、刷新策略），讲清优势与原理；非生产级 |
+| [`protobuf_study`](protobuf_study/) | C++17 | Linux（虚拟机已验证，protobuf 3.21.12） | CMake | 第三方序列化库 protobuf 学习：3 个 `.proto`（基础消息、公共类型、综合聊天消息）+ 3 个示例 + `ctest`，覆盖 proto3 语法、`protoc` 编译与 CMake 集成、序列化/反序列化 API、wire format 编码、`package`/命名空间与字段兼容性；非生产级 |
 | [`DPDK/Ustack`](DPDK/Ustack/) | C | Linux（VMware 虚拟机） | Makefile | DPDK 24.11.7 接管 vmxnet3，轮询收包，解析 Ethernet/IPv4/UDP/TCP/ICMP，打印 payload 并回显；实现 ARP 应答器和 ICMP Echo Reply（ping）；含大页、vfio、VMnet、ARP 动态解析的完整排错记录 |
 
 > `coroutine/` 目录还保留了 `setjmp/longjmp` 与 `ucontext` 的最小实验，作为理解协程切换的前置材料，详见它自己的 README。
@@ -114,6 +124,12 @@ cpp_internet_study/
   4096 桶 × 65536 槽位的固定哈希表（自旋锁保护），程序退出时自动打印未释放内存的
   文件、行号与大小；演示跨 `module_a.cpp` / `module_b.cpp` / `module_c.c` /
   `main.cpp` 定位 4 处泄漏；Windows/Linux，只依赖 C11/C++17 标准库，非生产级。
+- [`component/spdlog`](component/spdlog/)：第三方日志库 spdlog v1.17.0 学习分支。
+  `spdlog/` 保留上游源码快照，`demo/` 编写 5 个学习样例，分别演示工厂/自定义
+  创建 logger、内置 sink 与自定义 `MemorySink`/`SlowSink`、`set_pattern` 与
+  自定义格式化标识、异步 logger（`block` 背压、`overrun_oldest`、`discard_new`）、
+  以及 `flush_on` / `flush_every` / 文件缓冲 / 异步 flush 等刷新策略；
+  重点在理解 spdlog 的优势与原理，非生产级。
 
 详细设计见 [`component/README.md`](component/README.md)；MySQL 连接池的 API、构建和
 手工验证见 [`component/mysqlconnection/README.md`](component/mysqlconnection/README.md)；
@@ -125,7 +141,9 @@ cpp_internet_study/
 死锁检测的有向图设计、检测线程、调试记录与已知限制见
 [`component/deadlock_detect/README.md`](component/deadlock_detect/README.md)；
 内存泄漏检测的条件编译开关、宏改写原理、调试记录与已知限制见
-[`component/memleak_detect/README.md`](component/memleak_detect/README.md)。
+[`component/memleak_detect/README.md`](component/memleak_detect/README.md)；
+spdlog 的优势、核心原理、样例一览与源码阅读路径见
+[`component/spdlog/README.md`](component/spdlog/README.md)。
 
 ---
 
@@ -150,6 +168,29 @@ cpp_internet_study/
 `TCP_P2P_KVSTORE` 条件编译接入行协议与内存存储，把“文本对聊”扩成多客户端
 KV 服务器；存储层本身又用 `KVSTORE_TABLE_BACKEND` 在可变长数组、红黑树、
 哈希表三种实现之间做编译期选择。它不新增第 7 条主线，而是第 3 条主线的应用层落点。
+
+---
+
+## protobuf 序列化学习（分支）
+
+`protobuf_study/` 不占网络主线，是第三方序列化库 protobuf 的学习分支：用 C++17 +
+CMake 练习 proto3 的 `.proto` 编写、`protoc` 编译、序列化 / 反序列化 API、
+wire format 编码、`package` 与 C++ 命名空间以及字段编号与兼容性等工程实践。
+`proto/` 下有三个协议文件（基础消息、跨文件引用的公共类型、包含嵌套消息 / 枚举 /
+oneof / repeated / map / bytes / `Timestamp` 的综合聊天消息），`src/` 下有三个示例
+（基础读写、综合消息、逐字节编码对照），`tests/` 下的断言通过 `ctest` 运行。
+已在 Linux 虚拟机（protobuf 3.21.12）上构建并通过测试。
+
+```bash
+cd protobuf_study
+cmake -S . -B build
+cmake --build build -j
+ctest --test-dir build --output-on-failure
+./build/ex01_basic && ./build/ex02_full && ./build/ex03_wire_format
+```
+
+完整知识整理、协议文件说明、编码规则与排错记录见
+[`protobuf_study/README.md`](protobuf_study/README.md)。
 
 ---
 
@@ -293,12 +334,43 @@ cmake --build build -j
 ```
 
 `component/` 下的 `threadpool`、`Timer`、`mempool`、`mysqlconnection`、
-`lock_free_queue`、`user_net_buffer`、`deadlock_detect` 与 `memleak_detect`
+`lock_free_queue`、`user_net_buffer`、`deadlock_detect`、`memleak_detect`
 也在各自子目录用同样的 CMake 命令构建；其中 `threadpool`、`Timer` 和
 `mysqlconnection` 需要 Linux（pthread；`Timer` 还使用 timerfd / epoll / eventfd），
 `mysqlconnection` 还需要 libmysqlclient / libmariadb 开发包和可访问的 MySQL 服务端，
 `mempool`、`lock_free_queue`、`user_net_buffer`、`deadlock_detect` 与
-`memleak_detect` 的核心在 Windows/Linux 均可构建。`mysqlconnection` 当前构建产物是静态库 `libmysqlpool.a`，没有独立的
+`memleak_detect` 的核心在 Windows/Linux 均可构建。`component/spdlog` 略有不同：
+`spdlog/` 是第三方源码快照，构建入口在 `spdlog/demo/`，需要虚拟机中已预先编译
+安装 spdlog 1.17.0（`find_package(spdlog CONFIG REQUIRED)`，自定义前缀加
+`-DCMAKE_PREFIX_PATH=...`），会生成 5 个示例可执行文件：
+
+```bash
+cd component/spdlog/demo
+cmake -S . -B build
+cmake --build build -j
+./build/ex01_logger   # 其余：ex02_sink、ex03_formatter、ex04_async、ex05_flush
+```
+
+`protobuf_study` 在仓库根目录下，需要虚拟机中已安装 protobuf（Ubuntu：
+`sudo apt install protobuf-compiler libprotobuf-dev`），用同样的 CMake 命令构建；
+`CMakeLists.txt` 先用 `find_package(protobuf CONFIG QUIET)`，找不到再回退
+`find_package(Protobuf REQUIRED)`（当前虚拟机的 3.21.12 走的是后者）：
+
+```bash
+cd protobuf_study
+cmake -S . -B build
+cmake --build build -j
+ctest --test-dir build --output-on-failure
+./build/ex01_basic
+./build/ex02_full
+./build/ex03_wire_format
+```
+
+`.proto` 由 `protoc --cpp_out` 生成到 `build/generated/`，再与生成代码一起编进静态库
+`pb_protos`；三个示例与一个测试均链接该库。详见
+[`protobuf_study/README.md`](protobuf_study/README.md)。
+
+`mysqlconnection` 当前构建产物是静态库 `libmysqlpool.a`，没有独立的
 demo 可执行文件；`lock_free_queue` 是纯头文件库，测试用 `ctest` 运行：
 
 ```bash
@@ -474,6 +546,8 @@ gcc -O2 -Wall -Wextra -pthread \
 | `component/user_net_buffer` | ✅（三种后端 × 基础/KV 构建已验证） | ✅（C11 核心库；`tcp_p2p` 联调仅 Linux） |
 | `component/deadlock_detect` | ✅（演示已通过） | ✅（C++17 标准库线程；MSVC 未实测） |
 | `component/memleak_detect` | ✅（OFF / ON 均已验证） | ✅（C11/C++17 标准库；MSVC 未实测） |
+| `component/spdlog` | ✅（Linux 虚拟机已验证，需已安装 spdlog 1.17.0） | ✅（spdlog 与样例代码跨平台；样例未实测） |
+| `protobuf_study` | ✅（Linux 虚拟机已验证，需已安装 protobuf 3.21.12） | ✅（protobuf 与样例代码跨平台；样例未实测） |
 | `DPDK/Ustack` | ✅（仅 VMware Ubuntu 虚拟机） | ❌（需要 vfio、大页和 Linux DPDK 环境） |
 
 ### 常见命令
@@ -520,8 +594,8 @@ ip neigh show 10.10.10.100
 |----|------|
 | 系统 | Linux（`multi_io` 额外支持 Windows + MSVC；`coroutine` 依赖 glibc 的 `ucontext` 与 `epoll`；`netio/io_uring` 需要内核 ≥ 5.6） |
 | 编译器 | GCC / Clang，C++17 与 C11 |
-| 构建 | CMake ≥ 3.13（`tcp_p2p`、`component/mysqlconnection`、`component/lock_free_queue`、`component/user_net_buffer` 与 `component/memleak_detect` 要求 ≥ 3.16；`component/Timer` 与 `component/deadlock_detect` 要求 ≥ 3.10）；`NtyCo-master` 与 `DPDK/Ustack` 使用 Make；`netio/io_uring` 使用 gcc + 仓库内 liburing；`test/` 使用 gcc + pthread |
-| 依赖 | 主线项目无第三方库。`udp_kcp` 自带的 `ikcp.c/h` 是 vendored 源码，不通过包管理器获取；`netio/io_uring` 的 `liburing-master`（v2.15）是随仓库提供的源码；`NtyCo-master` 的 WebSocket / MySQL / Redis 示例额外依赖 OpenSSL、libmysqlclient、hiredis；`test/` 只依赖 glibc 的 pthread/poll；`component/mysqlconnection` 额外依赖 libmysqlclient 或 libmariadb 开发包，以及可访问的 MySQL/MariaDB 服务端；`component/lock_free_queue` 只依赖标准库 `<atomic>` / `<thread>`；`component/user_net_buffer` 只依赖 C 标准库，无第三方库；`component/deadlock_detect` 只依赖 C++17 标准库线程设施（`<thread>` / `<mutex>` / `<condition_variable>` / `<atomic>`），无第三方库；`component/memleak_detect` 只依赖 C/C++ 标准库（C11 + C++17），无第三方库 |
+| 构建 | CMake ≥ 3.13（`tcp_p2p`、`component/mysqlconnection`、`component/lock_free_queue`、`component/user_net_buffer`、`component/memleak_detect`、`component/spdlog/demo` 与 `protobuf_study` 要求 ≥ 3.16；`component/Timer` 与 `component/deadlock_detect` 要求 ≥ 3.10）；`NtyCo-master` 与 `DPDK/Ustack` 使用 Make；`netio/io_uring` 使用 gcc + 仓库内 liburing；`test/` 使用 gcc + pthread |
+| 依赖 | 主线项目无第三方库。`udp_kcp` 自带的 `ikcp.c/h` 是 vendored 源码，不通过包管理器获取；`netio/io_uring` 的 `liburing-master`（v2.15）是随仓库提供的源码；`NtyCo-master` 的 WebSocket / MySQL / Redis 示例额外依赖 OpenSSL、libmysqlclient、hiredis；`test/` 只依赖 glibc 的 pthread/poll；`component/mysqlconnection` 额外依赖 libmysqlclient 或 libmariadb 开发包，以及可访问的 MySQL/MariaDB 服务端；`component/lock_free_queue` 只依赖标准库 `<atomic>` / `<thread>`；`component/user_net_buffer` 只依赖 C 标准库，无第三方库；`component/deadlock_detect` 只依赖 C++17 标准库线程设施（`<thread>` / `<mutex>` / `<condition_variable>` / `<atomic>`），无第三方库；`component/memleak_detect` 只依赖 C/C++ 标准库（C11 + C++17），无第三方库；`component/spdlog` 是第三方库学习分支，依赖 spdlog 1.17.0（需预先编译安装，内部使用打包的 fmt 源码，也支持外部 fmt / `std::format`）；`protobuf_study` 是第三方序列化库学习分支，依赖 protobuf（`protoc` + `libprotobuf`，虚拟机已验证 3.21.12；CMake 通过 `find_package(protobuf CONFIG)` / `find_package(Protobuf)` 查找） |
 | io_uring | Linux 内核 ≥ 5.6；构建前在 `netio/io_uring/liburing-master` 执行 `./configure && make -C src` |
 | DPDK | DPDK 24.11.7（`pkg-config libdpdk`），VMware 虚拟机，`vmxnet3` 网卡，vfio-pci + no-IOMMU + 大页 |
 
@@ -529,8 +603,11 @@ ip neigh show 10.10.10.100
 > 源码在本机编写；`coroutine`、`tcp_p2p`、`udp_kcp`、`netio/io_uring`、`test` 等依赖
 > Linux 系统调用的项目，以及 `component/threadpool`、`component/Timer`、
 > `component/mysqlconnection`、`component/lock_free_queue`、
-> `component/user_net_buffer` 的 tcp_p2p 联调、`component/deadlock_detect` 与
-> `component/memleak_detect`，统一在 **虚拟机中的 Linux** 上编译、运行和测试；
+> `component/user_net_buffer` 的 tcp_p2p 联调、`component/deadlock_detect`、
+> `component/memleak_detect`、`component/spdlog/demo` 与 `protobuf_study`，统一在
+> **虚拟机中的 Linux** 上编译、运行和测试；`spdlog/demo` 还需要虚拟机中已编译安装
+> spdlog 1.17.0，`protobuf_study` 需要虚拟机中已安装 protobuf（`protobuf-compiler` +
+> `libprotobuf-dev`，已验证 3.21.12）；
 > `mysqlconnection` 还需要在虚拟机中启动 MySQL/MariaDB 并准备测试库。
 > `netio/io_uring` 还要求虚拟机内核 ≥ 5.6 且未通过 seccomp 禁用 io_uring。
 > `test/` 的压测客户端同样在虚拟机中运行，并建议把服务端 stdout 重定向到
@@ -549,10 +626,17 @@ ip neigh show 10.10.10.100
 - **平台相关代码**：用 `if(UNIX)` / `if(WIN32)` 在 CMake 里隔离，或在源码里用 `#ifdef` 包住。
 - **不引入外部依赖**：学习项目优先自己实现，能用标准库就不用第三方库。
   例外是 `netio/io_uring/liburing-master`（随仓库提供的 liburing 源码）、
-  `udp_kcp` 自带的 `ikcp.c/h`，以及 `component/mysqlconnection` 使用的
-  libmysqlclient / libmariadb（连接池本身就是要学习客户端库的使用）。
-- **第三方源码**：`coroutine/NtyCo-master/` 是原样保留的参考实现，保留其 Makefile 和外部依赖，
-  不纳入主线的 CMake 构建，也不按本仓库的代码风格改写。
+  `udp_kcp` 自带的 `ikcp.c/h`、`component/mysqlconnection` 使用的
+  libmysqlclient / libmariadb（连接池本身就是要学习客户端库的使用），
+  以及 `component/spdlog`（以第三方日志库为学习对象，样例链接已安装的 spdlog）
+  和 `protobuf_study`（以 protobuf 序列化库为学习对象，链接已安装的 libprotobuf 并用
+  `protoc` 生成代码）。
+- **protobuf 生成代码**：`protobuf_study` 的 `.pb.h` / `.pb.cc` 由 `protoc` 在构建时生成到
+  `build/generated/`，不手工修改、不提交；`.proto` 源文件放在 `proto/` 下，目录结构与
+  `package` 对齐（如 `proto/study/chat/v1/chat.proto` ↔ `package study.chat.v1`）。
+- **第三方源码**：`coroutine/NtyCo-master/` 与 `component/spdlog/spdlog/` 是原样保留的
+  第三方源码 / 参考实现，保留原有构建文件与外部依赖，不纳入主线的 CMake 构建，
+  也不按本仓库的代码风格改写；spdlog 的学习样例单独放在 `component/spdlog/demo/`。
 - **DPDK 实验**：`DPDK/Ustack/Makefile` 复制自 DPDK 官方示例
   `examples/helloworld/Makefile`，仅修改 `APP`（helloworld → ustack）和
   `SRCS-y`（main.c → ustack.c），并把 `ln -sf` 改为 `cp`——VMware 共享目录
